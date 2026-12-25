@@ -16,16 +16,20 @@ import com.wifichat.MainActivity
 import com.wifichat.R
 import com.wifichat.WIFIChatApp
 import com.wifichat.network.LocalChatServer
+import com.wifichat.network.PortMappingManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
  * Foreground Service keeping the embedded Ktor server alive in the background
- * with a WakeLock, WifiLock, and persistent notification showing the LAN URL.
+ * with a WakeLock, WifiLock, persistent notification, and automatic UPnP/NAT-PMP lease renewal.
  */
 class ChatServerService : Service() {
 
@@ -35,6 +39,7 @@ class ChatServerService : Service() {
         const val ACTION_RESTART = "com.wifichat.action.RESTART_SERVER"
         private const val CHANNEL_ID = "wifichat_server_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val LEASE_RENEWAL_INTERVAL_MS = 45L * 60L * 1000L // 45 minutes
 
         fun start(context: Context) {
             val intent = Intent(context, ChatServerService::class.java).apply { action = ACTION_START }
@@ -64,6 +69,7 @@ class ChatServerService : Service() {
     private lateinit var server: LocalChatServer
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var leaseRenewalJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -75,7 +81,8 @@ class ChatServerService : Service() {
         serviceScope.launch {
             app.repository.serverState.collectLatest { state ->
                 val text = if (state.isRunning) {
-                    "${state.serverUrl} • ${state.connectedClients} connected"
+                    val wanHint = if (state.portMappingActive) " • ${state.portMappingProtocol}" else ""
+                    "${state.serverUrl}$wanHint • ${state.connectedClients} connected"
                 } else {
                     "Server stopped"
                 }
@@ -89,29 +96,59 @@ class ChatServerService : Service() {
         val app = application as WIFIChatApp
         when (intent?.action) {
             ACTION_STOP -> {
-                server.stop()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                leaseRenewalJob?.cancel()
+                serviceScope.launch {
+                    PortMappingManager.removePortMapping()
+                    server.stop()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
                 return START_NOT_STICKY
             }
             ACTION_RESTART -> {
                 startForeground(NOTIFICATION_ID, buildNotification("Restarting WIFIChat server..."))
+                leaseRenewalJob?.cancel()
                 serviceScope.launch {
+                    PortMappingManager.removePortMapping()
                     server.stop()
-                    server.start(app.repository.prefs.getPort())
+                    val port = app.repository.prefs.getPort()
+                    server.start(port)
+                    app.repository.discoverAndConfigureInternet()
+                    startLeaseRenewal(app)
                 }
             }
             else -> {
                 startForeground(NOTIFICATION_ID, buildNotification("Starting WIFIChat server..."))
                 serviceScope.launch {
-                    server.start(app.repository.prefs.getPort())
+                    val port = app.repository.prefs.getPort()
+                    server.start(port)
+                    app.repository.discoverAndConfigureInternet()
+                    startLeaseRenewal(app)
                 }
             }
         }
         return START_STICKY
     }
 
+    private fun startLeaseRenewal(app: WIFIChatApp) {
+        leaseRenewalJob?.cancel()
+        leaseRenewalJob = serviceScope.launch {
+            while (isActive) {
+                delay(LEASE_RENEWAL_INTERVAL_MS)
+                if (app.repository.prefs.isUpnpEnabled() && app.repository.serverState.value.isRunning) {
+                    app.repository.discoverAndConfigureInternet()
+                }
+            }
+        }
+    }
+
     override fun onDestroy() {
+        leaseRenewalJob?.cancel()
+        runCatching {
+            kotlinx.coroutines.runBlocking {
+                PortMappingManager.removePortMapping()
+            }
+        }
         server.stop()
         releaseLocks()
         serviceScope.cancel()
@@ -125,7 +162,7 @@ class ChatServerService : Service() {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WIFIChat::ServerWakeLock").apply {
                 setReferenceCounted(false)
-                acquire(12 * 60 * 60 * 1000L) // 12h safety timeout
+                acquire(12 * 60 * 60 * 1000L)
             }
         } catch (_: Exception) {
         }
@@ -191,7 +228,7 @@ class ChatServerService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("WIFIChat Host Active")
+            .setContentTitle("WIFIChat v3 Host Active")
             .setContentText(contentText)
             .setContentIntent(openPending)
             .setOngoing(true)

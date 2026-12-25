@@ -6,8 +6,16 @@
   const MAX_BATCH_FILES = 250;
   const LAN_PROBE_TIMEOUT_MS = 2500;
 
+  // Parse Smart Invite Link parameters (?lan=...&wan=... or #lan=...&wan=...)
+  const inviteParams = new URLSearchParams(location.search || location.hash.replace(/^#/, ""));
+  const inviteLan = inviteParams.get("lan");
+  const inviteWan = inviteParams.get("wan");
+  if (inviteLan) localStorage.setItem("wifichat_lan_url", inviteLan.replace(/\/+$/, ""));
+  if (inviteWan) localStorage.setItem("wifichat_tunnel_url", inviteWan.replace(/\/+$/, ""));
+
   let apiBase = location.origin;
   let activeChannel = location.protocol === "https:" ? "Internet Tunnel" : "LAN";
+  let lanUrlCached = localStorage.getItem("wifichat_lan_url") || "";
   let tunnelUrl = localStorage.getItem("wifichat_tunnel_url") || "";
 
   let sessionToken = localStorage.getItem("wifichat_token") || null;

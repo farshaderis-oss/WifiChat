@@ -41,7 +41,7 @@ data class ChatMessageDto(
 data class LoginRequest(
     val password: String,
     val label: String? = null,
-    val channel: String? = null // "LAN" | "Internet Tunnel"
+    val channel: String? = null // "LAN" | "Direct Public IP" | "Internet Tunnel" | "Relay Fallback"
 )
 
 @Serializable
@@ -75,7 +75,13 @@ data class AuthStatusResponse(
 @Serializable
 data class NetworkConfigResponse(
     val lanUrl: String,
+    val publicUrl: String = "",
     val tunnelUrl: String,
+    val relayUrl: String = "",
+    val smartInviteUrl: String = "",
+    val internetStatus: String = "LAN_ONLY",
+    val portMappingProtocol: String = "NONE",
+    val identityFingerprint: String = "",
     val pqcSuite: String,
     val version: String
 )
@@ -131,6 +137,22 @@ data class UploadProgress(
     val totalBytes: Long = 0L
 )
 
+enum class InternetStatus(val label: String) {
+    CHECKING("Checking network..."),
+    LAN_ONLY("LAN Only"),
+    DIRECT_PUBLIC_UPNP("Direct Public IP via UPnP"),
+    DIRECT_PUBLIC_NATPMP("Direct Public IP via NAT-PMP"),
+    BEHIND_CGNAT("Behind CGNAT (Carrier NAT)"),
+    RELAY_FALLBACK("Relay Fallback Configured")
+}
+
+data class ReachabilityResult(
+    val reachable: Boolean,
+    val latencyMs: Long = 0L,
+    val targetUrl: String = "",
+    val diagnosis: String = ""
+)
+
 data class ServerState(
     val isRunning: Boolean = false,
     val ipAddress: String = "127.0.0.1",
@@ -138,8 +160,30 @@ data class ServerState(
     val connectedClients: Int = 0,
     val activeSessions: Int = 0,
     val tunnelUrl: String = "",
+    val relayUrl: String = "",
+    val publicIp: String = "",
+    val routerWanIp: String = "",
+    val upnpEnabled: Boolean = true,
+    val portMappingActive: Boolean = false,
+    val portMappingProtocol: String = "NONE",
+    val portMappingDetail: String = "",
+    val internetStatus: InternetStatus = InternetStatus.LAN_ONLY,
+    val identityFingerprint: String = "",
+    val smartInviteUrl: String = "",
+    val reachability: ReachabilityResult? = null,
     val lastError: String? = null
 ) {
     val serverUrl: String
         get() = "http://$ipAddress:$port"
+
+    val directPublicUrl: String
+        get() = if (publicIp.isNotBlank() && portMappingActive) "http://$publicIp:$port" else ""
+
+    val effectiveInternetUrl: String
+        get() = when {
+            tunnelUrl.isNotBlank() -> tunnelUrl
+            directPublicUrl.isNotBlank() -> directPublicUrl
+            relayUrl.isNotBlank() -> relayUrl
+            else -> ""
+        }
 }

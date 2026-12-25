@@ -176,17 +176,33 @@ class LocalChatServer(
 
                     // Public health & network metadata endpoints (no secrets)
                     get("/api/health") {
-                        call.respond(mapOf("status" to "ok", "clients" to activeSockets.size.toString()))
+                        val st = repository.serverState.value
+                        call.respond(
+                            mapOf(
+                                "status" to "ok",
+                                "version" to "3.0.0",
+                                "internetStatus" to st.internetStatus.name,
+                                "portMapping" to st.portMappingProtocol,
+                                "clients" to activeSockets.size.toString()
+                            )
+                        )
                     }
 
                     get("/api/config/network") {
                         val currentIp = NetworkUtils.getLocalIpv4Address()
+                        val st = repository.serverState.value
                         call.respond(
                             NetworkConfigResponse(
                                 lanUrl = "http://$currentIp:$port",
+                                publicUrl = st.directPublicUrl,
                                 tunnelUrl = repository.prefs.getTunnelUrl(),
+                                relayUrl = repository.prefs.getRelayUrl(),
+                                smartInviteUrl = st.smartInviteUrl,
+                                internetStatus = st.internetStatus.name,
+                                portMappingProtocol = st.portMappingProtocol,
+                                identityFingerprint = st.identityFingerprint,
                                 pqcSuite = PostQuantumCryptoManager.SUITE_NAME,
-                                version = "2.0.0"
+                                version = "3.0.0"
                             )
                         )
                     }

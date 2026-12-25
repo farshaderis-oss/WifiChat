@@ -5,6 +5,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -58,6 +60,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wifichat.data.model.InternetStatus
 import com.wifichat.data.model.LogEntry
 import com.wifichat.data.model.ServerState
 import com.wifichat.security.PostQuantumCryptoManager
@@ -87,6 +90,10 @@ fun HostSettingsScreen(
     onUpdatePort: (String) -> Unit,
     onUpdateHostLabel: (String) -> Unit,
     onUpdateTunnelUrl: (String) -> Unit,
+    onUpdateRelayUrl: (String) -> Unit,
+    onToggleUpnp: (Boolean) -> Unit,
+    onRefreshInternet: () -> Unit,
+    onTestExternal: () -> Unit,
     onToggleFlagSecure: (Boolean) -> Unit,
     onRunPqcSelfTest: () -> Unit,
     onRevokeDevice: (String) -> Unit,
@@ -98,6 +105,9 @@ fun HostSettingsScreen(
     var portInput by remember(serverState.port) { mutableStateOf(serverState.port.toString()) }
     var labelInput by remember(initialHostLabel) { mutableStateOf(initialHostLabel) }
     var tunnelInput by remember(serverState.tunnelUrl) { mutableStateOf(serverState.tunnelUrl) }
+    var relayInput by remember(serverState.relayUrl) { mutableStateOf(serverState.relayUrl) }
+    val qrTarget = serverState.smartInviteUrl.ifBlank { serverState.serverUrl }
+    val qrBitmap = remember(qrTarget) { QrCodeGenerator.generate(qrTarget, 420) }
 
     Column(
         modifier = Modifier
@@ -122,7 +132,7 @@ fun HostSettingsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = if (serverState.isRunning) "● Server Running (v2.0)" else "○ Server Stopped",
+                        text = if (serverState.isRunning) "● Server Running (v3.0)" else "○ Server Stopped",
                         color = if (serverState.isRunning) AccentEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
                         fontWeight = FontWeight.Bold,
                         style = MaterialTheme.typography.titleMedium
@@ -231,6 +241,14 @@ fun HostSettingsScreen(
                     fontSize = 11.5.sp,
                     color = AccentBlue
                 )
+                if (serverState.identityFingerprint.isNotBlank()) {
+                    Text(
+                        text = "Host Fingerprint: ${serverState.identityFingerprint}",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 Text(
                     text = "Android Keystore: ${if (isHardwareKeystoreBacked) "Hardware-Backed (TEE/StrongBox)" else "Software-Backed Keystore"}",
                     style = MaterialTheme.typography.bodySmall,
@@ -278,27 +296,151 @@ fun HostSettingsScreen(
             }
         }
 
-        // LAN-First + Internet Tunnel URL Card
+        // Built-In Internet Access (No 3rd-Party App Required) Card
         Card(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            border = BorderStroke(
+                1.dp,
+                when (serverState.internetStatus) {
+                    InternetStatus.DIRECT_PUBLIC_UPNP,
+                    InternetStatus.DIRECT_PUBLIC_NATPMP -> AccentEmerald.copy(alpha = 0.7f)
+                    InternetStatus.BEHIND_CGNAT -> AccentAmber.copy(alpha = 0.8f)
+                    else -> MaterialTheme.colorScheme.outline
+                }
+            ),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Built-In Internet Access (v3.0)",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    IconButton(onClick = onRefreshInternet, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Refresh Public IP & UPnP", modifier = Modifier.size(18.dp))
+                    }
+                }
+
+                val statusColor = when (serverState.internetStatus) {
+                    InternetStatus.DIRECT_PUBLIC_UPNP,
+                    InternetStatus.DIRECT_PUBLIC_NATPMP -> AccentEmerald
+                    InternetStatus.BEHIND_CGNAT -> AccentAmber
+                    InternetStatus.RELAY_FALLBACK -> AccentBlue
+                    InternetStatus.CHECKING -> AccentBlue
+                    InternetStatus.LAN_ONLY -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
                 Text(
-                    text = "LAN-First + Internet Tunnel URL",
-                    style = MaterialTheme.typography.titleMedium,
+                    text = "● Status: ${serverState.internetStatus.label}",
+                    color = statusColor,
+                    style = MaterialTheme.typography.bodySmall,
                     fontWeight = FontWeight.Bold
                 )
-                Text(
-                    text = "برای دسترسی خارج از وای‌فای داخلی، آدرس HTTPS تونل خود (مثل Cloudflare Tunnel یا Tailscale) را وارد کنید. کلاینت ابتدا LAN را با timeout 2.5s تست می‌کند و در صورت نبود، روی تونل سوییچ می‌شود.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text("LAN IP: ${serverState.ipAddress}:${serverState.port}", fontFamily = FontFamily.Monospace, fontSize = 11.5.sp)
+                        Text("Public IP (STUN): ${serverState.publicIp.ifBlank { "Detecting..." }}", fontFamily = FontFamily.Monospace, fontSize = 11.5.sp)
+                        if (serverState.routerWanIp.isNotBlank()) {
+                            Text("Router WAN IP: ${serverState.routerWanIp}", fontFamily = FontFamily.Monospace, fontSize = 11.5.sp)
+                        }
+                        if (serverState.portMappingDetail.isNotBlank()) {
+                            Text(
+                                text = "Port Map (${serverState.portMappingProtocol}): ${serverState.portMappingDetail}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                if (serverState.internetStatus == InternetStatus.BEHIND_CGNAT) {
+                    Surface(
+                        color = AccentAmber.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, AccentAmber.copy(alpha = 0.5f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Icon(Icons.Default.Warning, null, tint = AccentAmber, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = "هشدار CGNAT: اپراتور/مودم شما پشت NAT اشتراکی (CGNAT) است. هیچ گوشی به‌تنهایی بدون آدرس عمومی/رله نمی‌تواند اتصال ورودی مستقیم از اینترنت بگیرد. برای حل آن از وای‌فای خانگی با IP عمومی و UPnP فعال استفاده کنید یا یک آدرس DDNS / رله اختیاری در پایین وارد نمایید.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Auto Port-Forward (UPnP / NAT-PMP)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = "Opens router port ${serverState.port} automatically without external apps",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = serverState.upnpEnabled,
+                        onCheckedChange = onToggleUpnp
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = onTestExternal,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Test External Access")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("WIFIChat Smart Invite", qrTarget))
+                            Toast.makeText(context, "Smart invite link copied", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Copy Invite Link")
+                    }
+                }
+
+                serverState.reachability?.let { r ->
+                    Surface(
+                        color = if (r.reachable) AccentEmerald.copy(alpha = 0.14f) else AccentDanger.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = r.diagnosis,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (r.reachable) AccentEmerald else AccentDanger,
+                            modifier = Modifier.padding(9.dp)
+                        )
+                    }
+                }
+
                 OutlinedTextField(
                     value = tunnelInput,
                     onValueChange = { tunnelInput = it },
-                    label = { Text("https://your-tunnel.example.com") },
+                    label = { Text("Custom Direct / DDNS / HTTPS URL (optional)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -306,7 +448,45 @@ fun HostSettingsScreen(
                     onClick = { onUpdateTunnelUrl(tunnelInput) },
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Save Internet Tunnel URL")
+                    Text("Save Direct / DDNS URL")
+                }
+
+                OutlinedTextField(
+                    value = relayInput,
+                    onValueChange = { relayInput = it },
+                    label = { Text("Optional WebSocket Relay URL (for CGNAT)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedButton(
+                    onClick = { onUpdateRelayUrl(relayInput) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Save Optional Relay URL")
+                }
+
+                if (qrBitmap != null) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "Smart Invite QR Code (LAN-First → Internet Fallback)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Image(
+                            bitmap = qrBitmap,
+                            contentDescription = "WIFIChat Smart Invite QR Code",
+                            modifier = Modifier
+                                .size(172.dp)
+                                .background(Color.White, RoundedCornerShape(10.dp))
+                                .padding(6.dp)
+                        )
+                    }
                 }
             }
         }

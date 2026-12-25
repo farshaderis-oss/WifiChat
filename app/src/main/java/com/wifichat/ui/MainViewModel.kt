@@ -107,13 +107,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateTunnelUrl(url: String) {
         val trimmed = url.trim().trimEnd('/')
         if (trimmed.isNotEmpty() && !trimmed.startsWith("https://") && !trimmed.startsWith("http://")) {
-            showBanner("Tunnel URL must start with https:// or http://")
+            showBanner("Internet/DDNS URL must start with https:// or http://")
             return
         }
         repository.prefs.setTunnelUrl(trimmed)
         repository.updateServerState { it.copy(tunnelUrl = trimmed) }
-        repository.addLog("INFO", "Internet Tunnel URL updated: ${trimmed.ifBlank { "(cleared)" }}")
-        showBanner(if (trimmed.isBlank()) "Tunnel URL cleared" else "Tunnel URL saved")
+        repository.addLog("INFO", "Custom Internet/DDNS URL updated: ${trimmed.ifBlank { "(cleared)" }}")
+        viewModelScope.launch { repository.discoverAndConfigureInternet() }
+        showBanner(if (trimmed.isBlank()) "Internet URL cleared" else "Internet URL saved")
+    }
+
+    fun updateRelayUrl(url: String) {
+        val trimmed = url.trim().trimEnd('/')
+        if (trimmed.isNotEmpty() && !trimmed.startsWith("https://") && !trimmed.startsWith("http://") && !trimmed.startsWith("wss://")) {
+            showBanner("Relay URL must start with https://, http://, or wss://")
+            return
+        }
+        repository.prefs.setRelayUrl(trimmed)
+        repository.updateServerState { it.copy(relayUrl = trimmed) }
+        repository.addLog("INFO", "Optional Relay URL updated: ${trimmed.ifBlank { "(cleared)" }}")
+        viewModelScope.launch { repository.discoverAndConfigureInternet() }
+        showBanner(if (trimmed.isBlank()) "Relay URL cleared" else "Relay URL saved")
+    }
+
+    fun toggleUpnpAutoForward(enabled: Boolean) {
+        repository.prefs.setUpnpEnabled(enabled)
+        repository.updateServerState { it.copy(upnpEnabled = enabled) }
+        viewModelScope.launch {
+            repository.discoverAndConfigureInternet()
+        }
+        showBanner(if (enabled) "UPnP/NAT-PMP auto port-forward enabled" else "UPnP/NAT-PMP disabled")
+    }
+
+    fun refreshInternetDiscovery() {
+        viewModelScope.launch {
+            repository.discoverAndConfigureInternet()
+            showBanner("Network & Public IP refreshed")
+        }
+    }
+
+    fun testExternalConnectivity() {
+        viewModelScope.launch {
+            val res = repository.testExternalConnectivity()
+            showBanner(if (res.reachable) "External OK (${res.latencyMs}ms)" else "External unreachable — see diagnosis")
+        }
     }
 
     fun startServer() {

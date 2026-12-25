@@ -14,8 +14,8 @@ android {
         applicationId = "com.wifichat"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "2.0.0"
+        versionCode = 4
+        versionName = "3.0.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -89,6 +89,9 @@ dependencies {
 
     // BouncyCastle Post-Quantum Cryptography (ML-KEM-768 / FIPS-203 + X25519 + HKDF)
     implementation("org.bouncycastle:bcprov-jdk18on:1.79")
+
+    // Pure-Java QR Code generation (zero native deps, CI-safe)
+    implementation("com.google.zxing:core:3.5.3")
 
     // Room SQLite Persistence
     val roomVersion = "2.6.1"

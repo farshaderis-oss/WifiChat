@@ -8,12 +8,11 @@ import java.util.Base64
 import javax.crypto.SecretKey
 
 /**
- * Hardened host configuration store:
- * - Password is stored ONLY as salted PBKDF2-HMAC-SHA256 hash.
- * - Master AES-256 key is wrapped inside the hardware-backed Android Keystore (KeystoreManager).
- *   Automatically migrates legacy unwrapped v1 keys into Keystore on first launch.
- * - Stores Internet Tunnel/Relay URL (Cloudflare Tunnel / Tailscale / WireGuard HTTPS proxy).
- * - Stores FLAG_SECURE preference (enabled by default to block screenshots & Recents previews).
+ * Hardened host configuration store for WIFIChat v3.0:
+ * - Password stored ONLY as salted PBKDF2-HMAC-SHA256 hash.
+ * - Master AES-256 key wrapped inside Android Keystore (KeystoreManager).
+ * - Stores built-in internet settings: UPnP/NAT-PMP auto port-forwarding toggle,
+ *   optional DDNS/Public/Relay URL, and FLAG_SECURE preference.
  */
 class HostPreferences(context: Context) {
     private val prefs: SharedPreferences =
@@ -27,6 +26,8 @@ class HostPreferences(context: Context) {
         private const val KEY_PORT = "server_port"
         private const val KEY_HOST_LABEL = "host_label"
         private const val KEY_TUNNEL_URL = "internet_tunnel_url"
+        private const val KEY_UPNP_ENABLED = "upnp_auto_forward_enabled"
+        private const val KEY_RELAY_URL = "builtin_relay_url"
         private const val KEY_FLAG_SECURE = "flag_secure_enabled"
         private const val KEY_PWD_HASH = "pwd_hash"
         private const val KEY_PWD_SALT = "pwd_salt"
@@ -72,11 +73,26 @@ class HostPreferences(context: Context) {
         prefs.edit().putString(KEY_HOST_LABEL, label.trim().ifBlank { DEFAULT_HOST_LABEL }.take(32)).apply()
     }
 
+    /** Custom DDNS, public HTTPS reverse proxy, or direct internet URL (no third-party app required). */
     fun getTunnelUrl(): String = prefs.getString(KEY_TUNNEL_URL, "") ?: ""
 
     fun setTunnelUrl(url: String) {
         val cleaned = url.trim().trimEnd('/')
         prefs.edit().putString(KEY_TUNNEL_URL, cleaned).apply()
+    }
+
+    /** Optional built-in WebSocket relay endpoint for carriers behind CGNAT. */
+    fun getRelayUrl(): String = prefs.getString(KEY_RELAY_URL, "") ?: ""
+
+    fun setRelayUrl(url: String) {
+        val cleaned = url.trim().trimEnd('/')
+        prefs.edit().putString(KEY_RELAY_URL, cleaned).apply()
+    }
+
+    fun isUpnpEnabled(): Boolean = prefs.getBoolean(KEY_UPNP_ENABLED, true)
+
+    fun setUpnpEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_UPNP_ENABLED, enabled).apply()
     }
 
     fun isFlagSecureEnabled(): Boolean = prefs.getBoolean(KEY_FLAG_SECURE, true)

@@ -1,51 +1,36 @@
-# WIFIChat v2.0.0 — PQC-Hardened LAN-First Encrypted Chat & File Sharing
+# WIFIChat v3.0.0 — Built-In Internet Access + Hybrid Post-Quantum Security
 
-**WIFIChat v2** (`versionCode = 3`) is a self-hosted Android application (Kotlin + Jetpack Compose + Embedded Ktor CIO Server + Room SQLite) with a built-in high-contrast Web Client featuring:
+Self-hosted LAN-first & direct-internet chat + multi-file/folder transfer server built with **Kotlin + Jetpack Compose + Embedded Ktor CIO + Room SQLite + BouncyCastle Post-Quantum Cryptography**.
 
-- **Hybrid Post-Quantum Cryptography (`PostQuantumCryptoManager.kt`):** BouncyCastle `1.79` lightweight API implementing **X25519 + ML-KEM-768 (FIPS-203 / Kyber768)** + **HKDF-SHA256** + **AES-256-GCM with AAD**.
-- **Android Keystore Hardening (`KeystoreManager.kt`):** Non-exportable AES-256-GCM key wrapping the master key (hardware-backed TEE/StrongBox where supported).
-- **Mutual Device Pairing & Approval:** Every new device requires host approval with a matching **6-digit SAS verification code** derived via HKDF-SHA256 from hybrid PQC key material.
-- **LAN-First + Internet Tunnel Fallback:** Probes local Wi-Fi/Hotspot LAN first (2.5s timeout) and automatically falls back to your configured HTTPS Tunnel URL (**Cloudflare Tunnel** / **Tailscale** / **WireGuard**).
-- **`FLAG_SECURE`** enabled by default to block screenshots & Recents previews (configurable in **Host & Security**).
-- **All v1.1.0 features preserved:** Multi-file batch upload, full folder upload with path-traversal protection, streaming `ZipOutputStream` download, dark/light theme, WhatsApp-style three-dot menu, zero-truncation LTR code blocks.
+- **Version**: `3.0.0` (`versionCode = 4`)
+- **Package**: `com.wifichat`
+- **Stack**: Gradle `8.7`, AGP `8.5.2`, Kotlin `2.0.21`, KSP `2.0.21-1.0.27`, JDK `17`
+- **Crypto**: `org.bouncycastle:bcprov-jdk18on:1.79` (**X25519 + ML-KEM-768 + HKDF-SHA256 + AES-256-GCM-AAD**)
+- **QR Code**: `com.google.zxing:core:3.5.3` (pure Java, zero native deps)
+- **Default Host Password**: `wifichat1234` (salted PBKDF2-HMAC-SHA256; change immediately in **Host & Security**)
 
-> **Default Host Password:** `wifichat1234` (stored ONLY as salted PBKDF2-HMAC-SHA256 hash — change it immediately from **Host & Security**).
+## What's New in v3.0.0 (No Third-Party App Required on Home Routers)
 
----
+1. **Built-In Public IP Discovery (`PublicIpDiscovery.kt`)**
+   - Lightweight pure-Kotlin **RFC 5389 STUN** client (`stun.l.google.com:19302`, `stun1.l.google.com:19302`, `stun.cloudflare.com:3478`) with HTTPS fallback.
+   - Displays **LAN IP**, **Public IP (STUN)**, and **Router WAN IP** inside `Host & Security`.
+2. **Built-In UPnP IGD & NAT-PMP Auto Port-Forwarding (`PortMappingManager.kt`)**
+   - Pure-Kotlin SSDP + SOAP (`WANIPConnection` / `WANPPPConnection`) + RFC 6886 NAT-PMP fallback.
+   - Automatically opens TCP port (default `8080`), renews lease every 45 minutes, and removes mapping on server stop.
+3. **Real External Reachability Test & Root-Cause CGNAT Diagnostics**
+   - **Test External Access** button probes `GET /api/health` externally and reports latency or exact cause (router UPnP disabled, firewall blocking port, or carrier **CGNAT**).
+4. **Smart Invite Link + Built-In QR Code (`QrCodeGenerator.kt`)**
+   - Encodes both LAN and Internet/DDNS/Relay addresses (`?lan=...&wan=...`).
+   - Clients always try **LAN first (2.5s timeout)** and automatically fall back to the public/DDNS/relay address.
+5. **Host Identity Fingerprint (`TlsIdentityManager.kt`)**
+   - Persistent EC P-256 keypair wrapped in Android Keystore with SHA-256 fingerprint.
+   - *Note*: Ktor's embedded CIO engine does not support JVM `sslConnector`, so WIFIChat uses application-layer **Hybrid PQC (X25519 + ML-KEM-768) + AES-256-GCM-AAD** across LAN and Internet connections (and supports HTTPS reverse proxies / DDNS / optional WebSocket Relay URLs).
 
-## راه‌اندازی تونل اینترنتی امن (اختیاری — Cloudflare Tunnel یا Tailscale)
+## Real Network Reality: Home Wi-Fi vs Mobile Carrier CGNAT
 
-هرگز پورت `8080` را به‌صورت مستقیم و بدون رمزنگاری روی اینترنت باز نکنید. دو روش رایگان و امن:
+- **Home Wi-Fi with Public IP + UPnP Enabled**: Works directly with **no third-party app**. WIFIChat opens the router port automatically and shares `http://<public-ip>:<port>` via Smart Invite QR Code.
+- **Mobile Data / ISP Behind CGNAT (`100.64.0.0/10` or double-NAT)**: No phone app in the world can accept direct inbound TCP connections from the internet through a carrier's shared CGNAT firewall alone. WIFIChat detects this automatically, displays a clear CGNAT warning, and provides an **Optional WebSocket Relay / Custom DDNS URL** field as the fallback path.
 
-### روش ۱: Cloudflare Tunnel (موقت و سریع)
-روی سیستم/سرور داخل همان شبکه Wi-Fi:
-```bash
-cloudflared tunnel --url http://<LAN-IP>:8080
-```
-آدرس `https://xxxx.trycloudflare.com` تولیدشده را در بخش **Internet Tunnel URL** داخل تب **Host & Security** اپ اندروید (و تنظیمات کلاینت وب) وارد کنید.
+## Build on GitHub Actions
 
-### روش ۲: Tailscale (شبکه خصوصی WireGuard)
-1. Tailscale را روی گوشی میزبان و دستگاه‌های خود نصب کنید و با یک حساب وارد شوید.
-2. از آدرس خصوصی `http://<TAILSCALE-IP>:8080` یا `https://<DEVICE>.ts.net` به‌عنوان Tunnel URL استفاده کنید.
-
----
-
-## Pinned Build Stack (Verified Compatible)
-
-- **Gradle:** `8.7` (`gradle/wrapper/gradle-wrapper.properties`)
-- **AGP:** `8.5.2` | **Kotlin:** `2.0.21` | **KSP:** `2.0.21-1.0.27`
-- **JDK:** `17` (`temurin`) | **compileSdk/targetSdk:** `34` (`minSdk = 26`)
-- **BouncyCastle:** `org.bouncycastle:bcprov-jdk18on:1.79`
-- **Room:** `2.6.1` | **Ktor CIO:** `2.3.12` | **DocumentFile:** `1.0.1`
-
-### Optional: Download `gradle-wrapper.jar` locally (Windows PowerShell)
-```powershell
-curl.exe -L -o gradle\wrapper\gradle-wrapper.jar https://raw.githubusercontent.com/gradle/gradle/v8.7.0/gradle/wrapper/gradle-wrapper.jar
-```
-
----
-
-## Honest Security Notes
-
-- No encryption system can be claimed "100% unhackable." Security depends on keeping the host device uncompromised, changing the default password, verifying the 6-digit SAS code on every new device, and using HTTPS tunnels (Cloudflare Tunnel / Tailscale / WireGuard) outside trusted LAN networks.
-- BouncyCastle ML-KEM-768 is run via the lightweight API on Android for zero JCA provider conflicts, paired with Android Keystore key wrapping and field-level AES-256-GCM + AAD in Room SQLite and encrypted `.enc` files.
+Push to `main` — `.github/workflows/android.yml` builds with **JDK 17** and **Gradle 8.7** and uploads `WIFIChat-debug-apk`.

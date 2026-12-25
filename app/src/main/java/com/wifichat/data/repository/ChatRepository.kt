@@ -6,15 +6,22 @@ import com.wifichat.data.db.MessageEntity
 import com.wifichat.data.model.ChatMessageDto
 import com.wifichat.data.model.FolderFileEntry
 import com.wifichat.data.model.FolderManifest
+import com.wifichat.data.model.InternetStatus
 import com.wifichat.data.model.LogEntry
+import com.wifichat.data.model.ReachabilityResult
 import com.wifichat.data.model.ServerState
 import com.wifichat.data.model.WsEvent
+import com.wifichat.network.NetworkUtils
+import com.wifichat.network.PortMappingManager
+import com.wifichat.network.PublicIpDiscovery
 import com.wifichat.security.AesGcmCrypto
 import com.wifichat.security.HostPreferences
 import com.wifichat.security.KeystoreManager
 import com.wifichat.security.PostQuantumCryptoManager
 import com.wifichat.security.RateLimiter
 import com.wifichat.security.SessionManager
+import com.wifichat.security.TlsIdentityManager
+import java.net.URLEncoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -74,10 +81,17 @@ class ChatRepository(context: Context) {
     private val _wsEvents = MutableSharedFlow<WsEvent>(extraBufferCapacity = 128)
     val wsEvents: SharedFlow<WsEvent> = _wsEvents.asSharedFlow()
 
+    val identityFingerprint: String = runCatching {
+        TlsIdentityManager.getOrCreateFingerprint(appContext)
+    }.getOrDefault("unavailable")
+
     private val _serverState = MutableStateFlow(
         ServerState(
             port = prefs.getPort(),
-            tunnelUrl = prefs.getTunnelUrl()
+            tunnelUrl = prefs.getTunnelUrl(),
+            relayUrl = prefs.getRelayUrl(),
+            upnpEnabled = prefs.isUpnpEnabled(),
+            identityFingerprint = identityFingerprint
         )
     )
     val serverState: StateFlow<ServerState> = _serverState.asStateFlow()
@@ -104,6 +118,132 @@ class ChatRepository(context: Context) {
             "PQC Self-Test (${PostQuantumCryptoManager.SUITE_NAME}): ${if (ok) "PASSED" else "FAILED"}"
         )
         return ok
+    }
+
+    fun buildSmartInviteUrl(lanUrl: String, wanUrl: String): String {
+        val cleanLan = lanUrl.trim().trimEnd('/')
+        val cleanWan = wanUrl.trim().trimEnd('/')
+        if (cleanWan.isBlank()) return cleanLan
+        val encLan = URLEncoder.encode(cleanLan, "UTF-8")
+        val encWan = URLEncoder.encode(cleanWan, "UTF-8")
+        return "$cleanWan/?lan=$encLan&wan=$encWan"
+    }
+
+    suspend fun discoverAndConfigureInternet() {
+        val localIp = NetworkUtils.getLocalIpv4Address()
+        val port = prefs.getPort()
+        val upnpEnabled = prefs.isUpnpEnabled()
+        val tunnelUrl = prefs.getTunnelUrl()
+        val relayUrl = prefs.getRelayUrl()
+
+        updateServerState {
+            it.copy(
+                ipAddress = localIp,
+                port = port,
+                upnpEnabled = upnpEnabled,
+                tunnelUrl = tunnelUrl,
+                relayUrl = relayUrl,
+                identityFingerprint = identityFingerprint,
+                internetStatus = InternetStatus.CHECKING
+            )
+        }
+
+        val publicIp = PublicIpDiscovery.discoverPublicIp() ?: ""
+        var mappingActive = false
+        var mappingProtocol = "NONE"
+        var mappingDetail = "UPnP/NAT-PMP disabled"
+        var routerWanIp = ""
+
+        if (upnpEnabled) {
+            val mapResult = PortMappingManager.openPortMapping(localIp = localIp, internalPort = port, externalPort = port)
+            mappingActive = mapResult.success
+            mappingProtocol = mapResult.protocol
+            mappingDetail = mapResult.detail
+            routerWanIp = mapResult.externalIp ?: ""
+            addLog(if (mapResult.success) "INFO" else "WARN", mapResult.detail)
+        } else {
+            PortMappingManager.removePortMapping()
+        }
+
+        val effectivePublicIp = publicIp.ifBlank { routerWanIp }
+        val behindCgnat = PublicIpDiscovery.isBehindCgnat(routerWanIp.ifBlank { null }, effectivePublicIp.ifBlank { null })
+
+        val status = when {
+            relayUrl.isNotBlank() && behindCgnat -> InternetStatus.RELAY_FALLBACK
+            mappingActive && mappingProtocol == "UPnP-IGD" && !behindCgnat -> InternetStatus.DIRECT_PUBLIC_UPNP
+            mappingActive && mappingProtocol == "NAT-PMP" && !behindCgnat -> InternetStatus.DIRECT_PUBLIC_NATPMP
+            behindCgnat -> InternetStatus.BEHIND_CGNAT
+            relayUrl.isNotBlank() -> InternetStatus.RELAY_FALLBACK
+            else -> InternetStatus.LAN_ONLY
+        }
+
+        val lanUrl = "http://$localIp:$port"
+        val wanUrl = when {
+            tunnelUrl.isNotBlank() -> tunnelUrl
+            mappingActive && effectivePublicIp.isNotBlank() && !behindCgnat -> "http://$effectivePublicIp:$port"
+            relayUrl.isNotBlank() -> relayUrl
+            else -> ""
+        }
+        val smartInvite = buildSmartInviteUrl(lanUrl, wanUrl)
+
+        updateServerState {
+            it.copy(
+                publicIp = effectivePublicIp,
+                routerWanIp = routerWanIp,
+                portMappingActive = mappingActive,
+                portMappingProtocol = mappingProtocol,
+                portMappingDetail = mappingDetail,
+                internetStatus = status,
+                smartInviteUrl = smartInvite
+            )
+        }
+
+        addLog(
+            if (behindCgnat) "WARN" else "INFO",
+            "Network discovery: LAN=$localIp | Public=${effectivePublicIp.ifBlank { "unknown" }} | RouterWAN=${routerWanIp.ifBlank { "unknown" }} | Status=${status.label}"
+        )
+    }
+
+    suspend fun testExternalConnectivity(): ReachabilityResult {
+        val state = _serverState.value
+        val target = state.effectiveInternetUrl
+        if (target.isBlank()) {
+            val res = ReachabilityResult(
+                reachable = false,
+                targetUrl = "",
+                diagnosis = when (state.internetStatus) {
+                    InternetStatus.BEHIND_CGNAT ->
+                        "Behind carrier CGNAT. Direct inbound connections cannot reach this phone without a public DDNS/reverse proxy or optional WebSocket Relay."
+                    else ->
+                        "No external URL configured yet. Enable UPnP on a home router with a public IP, or enter a DDNS / HTTPS / Relay URL."
+                }
+            )
+            updateServerState { it.copy(reachability = res) }
+            return res
+        }
+
+        val probe = PublicIpDiscovery.testExternalReachability(target)
+        val diag = if (probe.reachable) {
+            "OK (${probe.latencyMs}ms) — External clients can reach $target"
+        } else {
+            buildString {
+                append(probe.message)
+                if (state.internetStatus == InternetStatus.BEHIND_CGNAT) {
+                    append(" • Root cause: Carrier CGNAT detected.")
+                } else if (!state.portMappingActive && state.tunnelUrl.isBlank() && state.relayUrl.isBlank()) {
+                    append(" • Root cause: Router UPnP/NAT-PMP did not open port ${state.port}.")
+                }
+            }
+        }
+        val res = ReachabilityResult(
+            reachable = probe.reachable,
+            latencyMs = probe.latencyMs,
+            targetUrl = target,
+            diagnosis = diag
+        )
+        updateServerState { it.copy(reachability = res) }
+        addLog(if (res.reachable) "INFO" else "WARN", "External reachability test ($target): $diag")
+        return res
     }
 
     fun refreshPairingAndSessionLists() {
