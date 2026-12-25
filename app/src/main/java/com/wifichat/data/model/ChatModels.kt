@@ -1,0 +1,95 @@
+package com.wifichat.data.model
+
+import kotlinx.serialization.Serializable
+
+@Serializable
+data class ChatMessageDto(
+    val id: String,
+    val senderId: String,
+    val senderLabel: String,
+    val type: String, // "text" | "code" | "file"
+    val content: String,
+    val fileId: String? = null,
+    val fileName: String? = null,
+    val fileSize: Long? = null,
+    val fileMimeType: String? = null,
+    val timestamp: Long,
+    val editedAt: Long? = null,
+    val deleted: Boolean = false
+)
+
+@Serializable
+data class LoginRequest(
+    val password: String,
+    val label: String? = null
+)
+
+@Serializable
+data class LoginResponse(
+    val token: String,
+    val clientId: String,
+    val clientLabel: String,
+    val expiresAt: Long
+)
+
+@Serializable
+data class AuthStatusResponse(
+    val authenticated: Boolean,
+    val clientId: String? = null,
+    val clientLabel: String? = null
+)
+
+@Serializable
+data class CreateMessageRequest(
+    val type: String = "text", // "text" | "code"
+    val content: String,
+    val senderLabel: String? = null
+)
+
+@Serializable
+data class UpdateMessageRequest(
+    val content: String,
+    val type: String? = null
+)
+
+@Serializable
+data class ErrorResponse(
+    val error: String
+)
+
+@Serializable
+data class WsEvent(
+    val event: String, // "message_created" | "message_updated" | "message_deleted" | "connected" | "pong" | "error" | "session_revoked"
+    val message: ChatMessageDto? = null,
+    val messageId: String? = null,
+    val clientId: String? = null,
+    val clientLabel: String? = null,
+    val clientsCount: Int? = null,
+    val detail: String? = null
+)
+
+@Serializable
+data class WsClientPayload(
+    val action: String, // "send_message" | "ping"
+    val type: String = "text",
+    val content: String = "",
+    val senderLabel: String? = null
+)
+
+data class LogEntry(
+    val timestamp: Long,
+    val level: String,
+    val message: String
+)
+
+data class ServerState(
+    val isRunning: Boolean = false,
+    val ipAddress: String = "127.0.0.1",
+    val port: Int = 8080,
+    val connectedClients: Int = 0,
+    val activeSessions: Int = 0,
+    val lastError: String? = null
+) {
+    val serverUrl: String
+        get() = "http://$ipAddress:$port"
+}

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">WIFIChat</string>
+    <string name="notification_channel_name">WIFIChat Server</string>
+    <string name="notification_channel_description">Keeps the local Wi-Fi chat server active in the background.</string>
+</resources>

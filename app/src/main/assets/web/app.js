@@ -1,0 +1,670 @@
+(() => {
+  "use strict";
+
+  const LARGE_MESSAGE_BYTES = 64 * 1024; // 64 KB threshold -> HTTP POST fallback
+  const MAX_RECONNECT_MS = 15000;
+
+  let sessionToken = localStorage.getItem("wifichat_token") || null;
+  let clientId = null;
+  let clientLabel = "Web Client";
+  let codeMode = false;
+  let editingMessageId = null;
+
+  let ws = null;
+  let reconnectAttempts = 0;
+  let reconnectTimer = null;
+  let pingTimer = null;
+
+  const messagesMap = new Map();
+  let openMenuId = null;
+
+  // DOM Elements
+  const loginView = document.getElementById("login-view");
+  const chatView = document.getElementById("chat-view");
+  const loginForm = document.getElementById("login-form");
+  const loginPassword = document.getElementById("login-password");
+  const loginLabel = document.getElementById("login-label");
+  const loginError = document.getElementById("login-error");
+
+  const wsIndicator = document.getElementById("ws-indicator");
+  const onlineCount = document.getElementById("online-count");
+  const clientIdentity = document.getElementById("client-identity");
+  const themeToggle = document.getElementById("theme-toggle");
+  const themeIcon = document.getElementById("theme-icon");
+  const logoutBtn = document.getElementById("logout-btn");
+
+  const messagesContainer = document.getElementById("messages-container");
+  const uploadProgressWrap = document.getElementById("upload-progress-wrap");
+  const uploadFileName = document.getElementById("upload-file-name");
+  const uploadPercent = document.getElementById("upload-percent");
+  const uploadBarFill = document.getElementById("upload-bar-fill");
+
+  const editBanner = document.getElementById("edit-banner");
+  const cancelEditBtn = document.getElementById("cancel-edit-btn");
+
+  const codeModeBtn = document.getElementById("code-mode-btn");
+  const fileInput = document.getElementById("file-input");
+  const transportHint = document.getElementById("transport-hint");
+  const messageInput = document.getElementById("message-input");
+  const sendBtn = document.getElementById("send-btn");
+  const toastEl = document.getElementById("toast");
+
+  // Theme setup (Dark Mode default)
+  const savedTheme = localStorage.getItem("wifichat_theme") || "dark";
+  applyTheme(savedTheme);
+
+  function applyTheme(theme) {
+    document.documentElement.setAttribute("data-theme", theme);
+    themeIcon.textContent = theme === "dark" ? "☀️" : "🌙";
+    localStorage.setItem("wifichat_theme", theme);
+  }
+
+  themeToggle.addEventListener("click", () => {
+    const current = document.documentElement.getAttribute("data-theme");
+    applyTheme(current === "dark" ? "light" : "dark");
+  });
+
+  function showToast(text) {
+    toastEl.textContent = text;
+    toastEl.classList.remove("hidden");
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => toastEl.classList.add("hidden"), 2200);
+  }
+
+  function authHeaders(extra = {}) {
+    const headers = { ...extra };
+    if (sessionToken) {
+      headers["Authorization"] = `Bearer ${sessionToken}`;
+    }
+    return headers;
+  }
+
+  function showLogin(errorMsg = "") {
+    disconnectWs();
+    chatView.classList.add("hidden");
+    loginView.classList.remove("hidden");
+    if (errorMsg) {
+      loginError.textContent = errorMsg;
+      loginError.classList.remove("hidden");
+    } else {
+      loginError.classList.add("hidden");
+    }
+  }
+
+  function showChat() {
+    loginView.classList.add("hidden");
+    chatView.classList.remove("hidden");
+    clientIdentity.textContent = clientLabel ? `${clientLabel} (${clientId || ""})` : "";
+  }
+
+  // Initial session check
+  async function bootstrap() {
+    try {
+      const res = await fetch("/api/auth/me", {
+        credentials: "same-origin",
+        headers: authHeaders()
+      });
+      if (!res.ok) {
+        sessionToken = null;
+        localStorage.removeItem("wifichat_token");
+        showLogin();
+        return;
+      }
+      const data = await res.json();
+      clientId = data.clientId;
+      clientLabel = data.clientLabel || "Web Client";
+      showChat();
+      await loadMessages();
+      connectWs();
+    } catch {
+      showLogin("خطا در اتصال به سرور");
+    }
+  }
+
+  loginForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    loginError.classList.add("hidden");
+
+    const password = loginPassword.value;
+    const label = loginLabel.value.trim() || "Web Client";
+
+    try {
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password, label })
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        loginError.textContent = data.error || "رمز عبور اشتباه است";
+        loginError.classList.remove("hidden");
+        return;
+      }
+
+      sessionToken = data.token;
+      localStorage.setItem("wifichat_token", sessionToken);
+      clientId = data.clientId;
+      clientLabel = data.clientLabel;
+      loginPassword.value = "";
+      showChat();
+      await loadMessages();
+      connectWs();
+    } catch {
+      loginError.textContent = "عدم دسترسی به سرور";
+      loginError.classList.remove("hidden");
+    }
+  });
+
+  logoutBtn.addEventListener("click", async () => {
+    try {
+      await fetch("/api/auth/logout", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: authHeaders()
+      });
+    } catch {
+      // Ignore network errors during logout
+    }
+    sessionToken = null;
+    localStorage.removeItem("wifichat_token");
+    messagesMap.clear();
+    renderMessages();
+    showLogin();
+  });
+
+  // Load initial messages
+  async function loadMessages() {
+    const res = await fetch("/api/messages", {
+      credentials: "same-origin",
+      headers: authHeaders()
+    });
+    if (res.status === 401) {
+      showLogin("نشست منقضی شده است. دوباره وارد شوید.");
+      return;
+    }
+    if (!res.ok) return;
+    const list = await res.json();
+    messagesMap.clear();
+    list.forEach((m) => messagesMap.set(m.id, m));
+    renderMessages(true);
+  }
+
+  // WebSocket with exponential backoff + ping keep-alive
+  function connectWs() {
+    disconnectWs();
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const tokenQuery = sessionToken ? `?token=${encodeURIComponent(sessionToken)}` : "";
+    const wsUrl = `${proto}//${location.host}/ws${tokenQuery}`;
+
+    ws = new WebSocket(wsUrl);
+
+    ws.onopen = () => {
+      reconnectAttempts = 0;
+      wsIndicator.classList.remove("offline");
+      wsIndicator.classList.add("online");
+      clearInterval(pingTimer);
+      pingTimer = setInterval(() => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ action: "ping" }));
+        }
+      }, 20000);
+    };
+
+    ws.onmessage = (event) => {
+      let data;
+      try {
+        data = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+
+      if (data.clientsCount != null) {
+        onlineCount.textContent = `${data.clientsCount} online`;
+      }
+
+      switch (data.event) {
+        case "connected":
+          if (data.clientId) clientId = data.clientId;
+          break;
+        case "message_created":
+        case "message_updated":
+          if (data.message && data.message.id) {
+            messagesMap.set(data.message.id, data.message);
+            renderMessages(data.event === "message_created");
+          }
+          break;
+        case "message_deleted":
+          if (data.messageId) {
+            messagesMap.delete(data.messageId);
+            renderMessages(false);
+          }
+          break;
+        case "session_revoked":
+          sessionToken = null;
+          localStorage.removeItem("wifichat_token");
+          showLogin("دسترسی همه کاربران توسط میزبان لغو شد.");
+          break;
+      }
+    };
+
+    ws.onclose = () => {
+      wsIndicator.classList.remove("online");
+      wsIndicator.classList.add("offline");
+      clearInterval(pingTimer);
+      if (sessionToken) {
+        const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), MAX_RECONNECT_MS);
+        reconnectAttempts++;
+        reconnectTimer = setTimeout(connectWs, delay);
+      }
+    };
+
+    ws.onerror = () => {
+      if (ws) ws.close();
+    };
+  }
+
+  function disconnectWs() {
+    clearTimeout(reconnectTimer);
+    clearInterval(pingTimer);
+    if (ws) {
+      ws.onclose = null;
+      ws.close();
+      ws = null;
+    }
+    wsIndicator.classList.remove("online");
+    wsIndicator.classList.add("offline");
+  }
+
+  // Composer helpers
+  codeModeBtn.addEventListener("click", () => {
+    codeMode = !codeMode;
+    codeModeBtn.classList.toggle("active", codeMode);
+    codeModeBtn.setAttribute("aria-pressed", String(codeMode));
+    messageInput.classList.toggle("code-mode", codeMode);
+    messageInput.dir = codeMode ? "ltr" : "auto";
+    messageInput.focus();
+  });
+
+  messageInput.addEventListener("input", () => {
+    const byteLen = new TextEncoder().encode(messageInput.value).length;
+    transportHint.textContent = byteLen > LARGE_MESSAGE_BYTES ? "HTTP (Large)" : "WS";
+  });
+
+  cancelEditBtn.addEventListener("click", () => {
+    editingMessageId = null;
+    editBanner.classList.add("hidden");
+    messageInput.value = "";
+    sendBtn.textContent = "ارسال";
+  });
+
+  sendBtn.addEventListener("click", handleSend);
+
+  messageInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !codeMode) {
+      e.preventDefault();
+      handleSend();
+    } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      handleSend();
+    }
+  });
+
+  async function handleSend() {
+    const content = messageInput.value;
+    if (!content) return;
+    const type = codeMode ? "code" : "text";
+
+    // Edit existing message
+    if (editingMessageId) {
+      const targetId = editingMessageId;
+      try {
+        const res = await fetch(`/api/messages/${encodeURIComponent(targetId)}`, {
+          method: "PUT",
+          credentials: "same-origin",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ content, type })
+        });
+        if (res.status === 401) return showLogin("نشست منقضی شده است.");
+        if (!res.ok) {
+          showToast("خطا در ویرایش پیام");
+          return;
+        }
+        editingMessageId = null;
+        editBanner.classList.add("hidden");
+        sendBtn.textContent = "ارسال";
+        messageInput.value = "";
+      } catch {
+        showToast("خطای شبکه در ویرایش");
+      }
+      return;
+    }
+
+    // Large text (>64 KB) uses HTTP POST directly for zero truncation
+    const byteLen = new TextEncoder().encode(content).length;
+    if (byteLen > LARGE_MESSAGE_BYTES || !ws || ws.readyState !== WebSocket.OPEN) {
+      try {
+        const res = await fetch("/api/messages", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ type, content, senderLabel: clientLabel })
+        });
+        if (res.status === 401) return showLogin("نشست منقضی شده است.");
+        if (!res.ok) {
+          showToast("خطا در ارسال پیام");
+          return;
+        }
+        messageInput.value = "";
+        transportHint.textContent = "WS";
+      } catch {
+        showToast("خطای شبکه در ارسال");
+      }
+      return;
+    }
+
+    // Normal real-time WS send
+    ws.send(
+      JSON.stringify({
+        action: "send_message",
+        type,
+        content,
+        senderLabel: clientLabel
+      })
+    );
+    messageInput.value = "";
+  }
+
+  // File upload with real progress bar via XMLHttpRequest
+  fileInput.addEventListener("change", () => {
+    const file = fileInput.files && fileInput.files[0];
+    if (!file) return;
+    fileInput.value = "";
+
+    const formData = new FormData();
+    formData.append("senderLabel", clientLabel);
+    formData.append("file", file, file.name);
+
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/files/upload", true);
+    xhr.withCredentials = true;
+    if (sessionToken) {
+      xhr.setRequestHeader("Authorization", `Bearer ${sessionToken}`);
+    }
+
+    uploadProgressWrap.classList.remove("hidden");
+    uploadFileName.textContent = `Uploading: ${file.name}`;
+    uploadPercent.textContent = "0%";
+    uploadBarFill.style.width = "0%";
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable) {
+        const pct = Math.round((ev.loaded / ev.total) * 100);
+        uploadPercent.textContent = `${pct}%`;
+        uploadBarFill.style.width = `${pct}%`;
+      }
+    };
+
+    xhr.onload = () => {
+      uploadProgressWrap.classList.add("hidden");
+      if (xhr.status === 401) {
+        showLogin("نشست منقضی شده است.");
+        return;
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        showToast(`فایل ارسال شد: ${file.name}`);
+      } else {
+        showToast("خطا در آپلود فایل");
+      }
+    };
+
+    xhr.onerror = () => {
+      uploadProgressWrap.classList.add("hidden");
+      showToast("خطای شبکه در آپلود فایل");
+    };
+
+    xhr.send(formData);
+  });
+
+  // Reliable copy helper (works over HTTP LAN where Clipboard API may be restricted)
+  async function copyFullText(rawText) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(rawText);
+        showToast("متن کامل کپی شد");
+        return;
+      }
+    } catch {
+      // Fallback below
+    }
+    const ta = document.createElement("textarea");
+    ta.value = rawText;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+      showToast("متن کامل کپی شد");
+    } catch {
+      showToast("کپی ناموفق بود");
+    }
+    document.body.removeChild(ta);
+  }
+
+  function formatTime(epoch) {
+    return new Date(epoch).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes || bytes < 1024) return `${bytes || 0} B`;
+    const kb = bytes / 1024;
+    if (kb < 1024) return `${kb.toFixed(1)} KB`;
+    return `${(kb / 1024).toFixed(2)} MB`;
+  }
+
+  function hasRtlChar(str) {
+    return /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/.test(str);
+  }
+
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".menu-wrap")) {
+      openMenuId = null;
+      document.querySelectorAll(".dropdown-menu").forEach((el) => el.classList.add("hidden"));
+    }
+  });
+
+  function renderMessages(scrollToBottom = false) {
+    const sorted = Array.from(messagesMap.values()).sort((a, b) => a.timestamp - b.timestamp);
+    messagesContainer.innerHTML = "";
+
+    if (sorted.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = "هنوز پیامی ثبت نشده است. اولین پیام یا فایل را ارسال کنید.";
+      messagesContainer.appendChild(empty);
+      return;
+    }
+
+    for (const msg of sorted) {
+      const isOutgoing = msg.senderId === clientId;
+      const row = document.createElement("div");
+      row.className = `msg-row ${isOutgoing ? "outgoing" : "incoming"}`;
+
+      const bubble = document.createElement("div");
+      bubble.className = `msg-bubble ${msg.type === "file" ? "file-bubble" : ""}`;
+
+      // Header + three-dot menu
+      const header = document.createElement("div");
+      header.className = "msg-header";
+
+      const sender = document.createElement("span");
+      sender.className = "sender-label";
+      sender.textContent = msg.senderLabel || (isOutgoing ? "You" : "Peer");
+      header.appendChild(sender);
+
+      const menuWrap = document.createElement("div");
+      menuWrap.className = "menu-wrap";
+
+      const trigger = document.createElement("button");
+      trigger.type = "button";
+      trigger.className = "menu-trigger";
+      trigger.textContent = "⋮";
+      trigger.title = "گزینه‌ها";
+
+      const dropdown = document.createElement("div");
+      dropdown.className = `dropdown-menu ${openMenuId === msg.id ? "" : "hidden"}`;
+
+      const addMenuItem = (label, onClick, isDanger = false) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = label;
+        if (isDanger) btn.className = "danger";
+        btn.addEventListener("click", () => {
+          openMenuId = null;
+          dropdown.classList.add("hidden");
+          onClick();
+        });
+        dropdown.appendChild(btn);
+      };
+
+      addMenuItem("کپی (Copy)", () => copyFullText(msg.content));
+      if (msg.type !== "file") {
+        addMenuItem("ویرایش (Edit)", () => {
+          editingMessageId = msg.id;
+          messageInput.value = msg.content;
+          codeMode = msg.type === "code";
+          codeModeBtn.classList.toggle("active", codeMode);
+          messageInput.classList.toggle("code-mode", codeMode);
+          messageInput.dir = codeMode ? "ltr" : "auto";
+          editBanner.classList.remove("hidden");
+          sendBtn.textContent = "ذخیره";
+          messageInput.focus();
+        });
+      }
+      addMenuItem("پیست (Paste)", () => {
+        messageInput.value = messageInput.value
+          ? `${messageInput.value}\n${msg.content}`
+          : msg.content;
+        messageInput.focus();
+      });
+      addMenuItem(
+        "حذف (Delete)",
+        async () => {
+          const res = await fetch(`/api/messages/${encodeURIComponent(msg.id)}`, {
+            method: "DELETE",
+            credentials: "same-origin",
+            headers: authHeaders()
+          });
+          if (res.status === 401) showLogin("نشست منقضی شده است.");
+          else if (!res.ok) showToast("خطا در حذف پیام");
+        },
+        true
+      );
+
+      trigger.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const shouldOpen = dropdown.classList.contains("hidden");
+        document.querySelectorAll(".dropdown-menu").forEach((el) => el.classList.add("hidden"));
+        openMenuId = shouldOpen ? msg.id : null;
+        dropdown.classList.toggle("hidden", !shouldOpen);
+      });
+
+      menuWrap.appendChild(trigger);
+      menuWrap.appendChild(dropdown);
+      header.appendChild(menuWrap);
+      bubble.appendChild(header);
+
+      // Content body
+      if (msg.type === "code") {
+        const wrap = document.createElement("div");
+        wrap.className = "code-block-wrap";
+
+        const toolbar = document.createElement("div");
+        toolbar.className = "code-toolbar";
+        const tag = document.createElement("span");
+        tag.textContent = "CODE (LTR)";
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "code-copy-btn";
+        copyBtn.textContent = "Copy Code";
+        copyBtn.addEventListener("click", () => copyFullText(msg.content));
+        toolbar.appendChild(tag);
+        toolbar.appendChild(copyBtn);
+
+        const pre = document.createElement("pre");
+        const code = document.createElement("code");
+        code.textContent = msg.content; // Safe textContent preserves raw whitespace without XSS
+        pre.appendChild(code);
+
+        wrap.appendChild(toolbar);
+        wrap.appendChild(pre);
+        bubble.appendChild(wrap);
+      } else if (msg.type === "file") {
+        const card = document.createElement("div");
+        card.className = "file-card";
+
+        const iconBox = document.createElement("div");
+        iconBox.className = "file-icon-box";
+        iconBox.textContent = isOutgoing ? "⬆️" : "⬇️";
+
+        const meta = document.createElement("div");
+        meta.className = "file-meta";
+
+        const fName = document.createElement("div");
+        fName.className = "file-name";
+        fName.textContent = msg.fileName || msg.content;
+
+        const fSub = document.createElement("div");
+        fSub.className = "file-sub";
+        fSub.textContent = `${isOutgoing ? "آپلود شده (Uploaded)" : "دریافت شده (Received)"} • ${formatBytes(msg.fileSize)}`;
+
+        meta.appendChild(fName);
+        meta.appendChild(fSub);
+
+        if (msg.fileId) {
+          const dl = document.createElement("a");
+          dl.className = "file-download-btn";
+          dl.href = `/api/files/download/${encodeURIComponent(msg.fileId)}`;
+          dl.setAttribute("download", msg.fileName || "file.bin");
+          dl.textContent = "دانلود فایل";
+          meta.appendChild(dl);
+        }
+
+        card.appendChild(iconBox);
+        card.appendChild(meta);
+        bubble.appendChild(card);
+      } else {
+        const textDiv = document.createElement("div");
+        textDiv.className = "msg-text";
+        textDiv.dir = hasRtlChar(msg.content) ? "rtl" : "ltr";
+        textDiv.textContent = msg.content;
+        bubble.appendChild(textDiv);
+      }
+
+      // Footer
+      const footer = document.createElement("div");
+      footer.className = "msg-footer";
+      if (msg.editedAt) {
+        const ed = document.createElement("span");
+        ed.textContent = "ویرایش‌شده •";
+        footer.appendChild(ed);
+      }
+      const time = document.createElement("span");
+      time.textContent = formatTime(msg.timestamp);
+      footer.appendChild(time);
+      bubble.appendChild(footer);
+
+      row.appendChild(bubble);
+      messagesContainer.appendChild(row);
+    }
+
+    if (scrollToBottom) {
+      messagesContainer.scrollTop = messagesContainer.scrollHeight;
+    }
+  }
+
+  bootstrap();
+})();

@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="fa" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WIFIChat — Local LAN Messenger</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <!-- Authentication View -->
+  <main id="login-view" class="auth-wrapper">
+    <section class="auth-card" aria-labelledby="login-title">
+      <div class="brand-badge">WIFIChat LAN</div>
+      <h1 id="login-title">ورود به چت شبکه محلی</h1>
+      <p class="auth-subtitle">برای اتصال به سرور میزبان، فقط رمز عبور را وارد کنید.</p>
+
+      <form id="login-form" autocomplete="off">
+        <label for="login-password">رمز عبور میزبان (Password)</label>
+        <input
+          id="login-password"
+          type="password"
+          placeholder="••••••••"
+          required
+          autofocus
+        />
+
+        <label for="login-label">نام نمایشی (اختیاری)</label>
+        <input
+          id="login-label"
+          type="text"
+          maxlength="32"
+          placeholder="مثلاً: Laptop Chrome"
+        />
+
+        <button id="login-btn" type="submit" class="btn-primary">ورود به چت</button>
+        <div id="login-error" class="error-banner hidden" role="alert"></div>
+      </form>
+    </section>
+  </main>
+
+  <!-- Main Chat View -->
+  <div id="chat-view" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-info">
+        <div class="brand-row">
+          <span id="ws-indicator" class="status-dot offline" title="Connection status"></span>
+          <span class="app-title">WIFIChat</span>
+          <span id="online-count" class="pill-count">0 online</span>
+        </div>
+        <span id="client-identity" class="identity-text"></span>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="theme-toggle" type="button" class="btn-icon" title="Toggle Dark/Light Theme">
+          <span id="theme-icon">☀️</span>
+        </button>
+        <button id="logout-btn" type="button" class="btn-secondary">خروج</button>
+      </div>
+    </header>
+
+    <section id="messages-container" class="messages-area" aria-live="polite"></section>
+
+    <!-- Upload Progress Bar -->
+    <div id="upload-progress-wrap" class="upload-bar-wrap hidden">
+      <div class="upload-bar-meta">
+        <span id="upload-file-name">Uploading...</span>
+        <span id="upload-percent">0%</span>
+      </div>
+      <div class="upload-track">
+        <div id="upload-bar-fill" class="upload-fill" style="width: 0%"></div>
+      </div>
+    </div>
+
+    <!-- Edit Mode Banner -->
+    <div id="edit-banner" class="edit-banner hidden">
+      <span>در حال ویرایش پیام...</span>
+      <button id="cancel-edit-btn" type="button" class="btn-text">لغو</button>
+    </div>
+
+    <!-- Composer -->
+    <footer class="composer">
+      <div class="composer-toolbar">
+        <button id="code-mode-btn" type="button" class="chip-btn" aria-pressed="false">
+          &lt;/&gt; حالت کد (LTR)
+        </button>
+
+        <label class="chip-btn file-btn" for="file-input">
+          📎 ارسال فایل
+          <input id="file-input" type="file" hidden />
+        </label>
+
+        <span id="transport-hint" class="transport-hint">WS</span>
+      </div>
+
+      <div class="composer-row">
+        <textarea
+          id="message-input"
+          rows="2"
+          dir="auto"
+          placeholder="پیام خود را بنویسید یا کد را اینجا بچسبانید..."
+        ></textarea>
+        <button id="send-btn" type="button" class="btn-send">ارسال</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Toast notification -->
+  <div id="toast" class="toast hidden" role="status"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
