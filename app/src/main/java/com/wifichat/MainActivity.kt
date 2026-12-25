@@ -11,7 +11,6 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Chat
@@ -39,7 +38,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.wifichat.ui.ChatScreen
 import com.wifichat.ui.HostSettingsScreen
@@ -66,6 +64,7 @@ class MainActivity : ComponentActivity() {
             val serverState by viewModel.serverState.collectAsState()
             val logs by viewModel.logs.collectAsState()
             val statusBanner by viewModel.statusBanner.collectAsState()
+            val uploadProgress by viewModel.uploadProgress.collectAsState()
             val usingDefaultPwd by viewModel.usingDefaultPassword.collectAsState()
 
             val snackbarHostState = remember { SnackbarHostState() }
@@ -146,11 +145,16 @@ class MainActivity : ComponentActivity() {
                                 messages = messages,
                                 hostClientId = viewModel.repository.hostClientId,
                                 darkTheme = darkTheme,
+                                uploadProgress = uploadProgress,
+                                parseFolderManifest = { json -> viewModel.repository.parseFolderManifest(json) },
                                 onSend = viewModel::sendMessage,
                                 onEdit = viewModel::editMessage,
                                 onDelete = viewModel::deleteMessage,
-                                onPickFile = { uri -> viewModel.sendFileFromUri(this@MainActivity, uri) },
-                                onSaveFile = { fId, uri -> viewModel.exportDecryptedFile(this@MainActivity, fId, uri) }
+                                onPickFiles = { uris -> viewModel.sendMultipleFilesFromUris(this@MainActivity, uris) },
+                                onPickFolder = { uri -> viewModel.sendFolderFromTreeUri(this@MainActivity, uri) },
+                                onCancelUpload = viewModel::cancelCurrentUpload,
+                                onSaveFile = { fId, uri -> viewModel.exportDecryptedFile(this@MainActivity, fId, uri) },
+                                onSaveFolderZip = { folderId, uri -> viewModel.exportFolderZip(this@MainActivity, folderId, uri) }
                             )
                         } else {
                             HostSettingsScreen(

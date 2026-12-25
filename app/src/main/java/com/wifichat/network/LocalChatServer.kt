@@ -5,6 +5,7 @@ import com.wifichat.data.model.AuthStatusResponse
 import com.wifichat.data.model.ChatMessageDto
 import com.wifichat.data.model.CreateMessageRequest
 import com.wifichat.data.model.ErrorResponse
+import com.wifichat.data.model.FolderFileEntry
 import com.wifichat.data.model.LoginRequest
 import com.wifichat.data.model.LoginResponse
 import com.wifichat.data.model.UpdateMessageRequest
@@ -37,6 +38,7 @@ import io.ktor.server.request.receiveMultipart
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
+import io.ktor.server.response.respondOutputStream
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
@@ -70,7 +72,7 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * Embedded Ktor CIO HTTP + WebSocket server bound strictly to 0.0.0.0.
  * Serves the bundled web client from assets/web/ and enforces session authentication
- * on all API and WebSocket routes.
+ * on all API, file/folder upload, streaming ZIP download, and WebSocket routes.
  */
 class LocalChatServer(
     private val context: Context,
@@ -78,7 +80,6 @@ class LocalChatServer(
 ) {
     companion object {
         const val SESSION_COOKIE_NAME = "wifichat_session"
-        private const val MAX_UPLOAD_BYTES = 50L * 1024L * 1024L // 50 MB limit
         private const val MAX_TEXT_BYTES = 5 * 1024 * 1024 // 5 MB text/code limit
     }
 
@@ -323,7 +324,7 @@ class LocalChatServer(
                         call.respond(mapOf("deleted" to id))
                     }
 
-                    // Files API (protected)
+                    // Single File Upload (protected, backwards-compatible)
                     post("/api/files/upload") {
                         val session = requireAuth(call) ?: return@post
                         val multipart = call.receiveMultipart()
@@ -352,7 +353,7 @@ class LocalChatServer(
                                             val read = input.read(chunk)
                                             if (read == -1) break
                                             total += read
-                                            if (total > MAX_UPLOAD_BYTES) {
+                                            if (total > ChatRepository.MAX_SINGLE_FILE_BYTES) {
                                                 tooLarge = true
                                                 break
                                             }
@@ -387,6 +388,132 @@ class LocalChatServer(
                         call.respond(HttpStatusCode.Created, created)
                     }
 
+                    // Multi-file & Full Folder Upload (protected, relativePath sanitized)
+                    post("/api/files/upload-batch") {
+                        val session = requireAuth(call) ?: return@post
+                        val multipart = call.receiveMultipart()
+                        var senderLabel = session.clientLabel
+                        var folderName = ""
+                        var isBatch = false
+                        val relativePaths = mutableListOf<String>()
+                        val storedEntries = mutableListOf<FolderFileEntry>()
+                        var fileIndex = 0
+                        var totalFolderBytes = 0L
+                        var errorMessage: String? = null
+                        var errorStatus = HttpStatusCode.BadRequest
+
+                        try {
+                            multipart.forEachPart { part ->
+                                if (errorMessage != null) {
+                                    part.dispose()
+                                    return@forEachPart
+                                }
+                                when (part) {
+                                    is PartData.FormItem -> {
+                                        when (part.name) {
+                                            "senderLabel" -> if (part.value.isNotBlank()) senderLabel = part.value.take(32)
+                                            "folderName" -> if (part.value.isNotBlank()) folderName = part.value
+                                            "isBatch" -> isBatch = part.value.equals("true", ignoreCase = true)
+                                            "relativePath" -> relativePaths.add(part.value)
+                                            "relativePaths" -> {
+                                                try {
+                                                    val parsed = jsonCodec.decodeFromString<List<String>>(part.value)
+                                                    relativePaths.clear()
+                                                    relativePaths.addAll(parsed)
+                                                } catch (_: Exception) {
+                                                    // Ignore malformed list, fall back to filename
+                                                }
+                                            }
+                                        }
+                                    }
+                                    is PartData.FileItem -> {
+                                        if (storedEntries.size >= ChatRepository.MAX_FOLDER_FILES) {
+                                            errorStatus = HttpStatusCode.PayloadTooLarge
+                                            errorMessage = "Too many files (max ${ChatRepository.MAX_FOLDER_FILES})"
+                                            part.dispose()
+                                            return@forEachPart
+                                        }
+
+                                        val originalName = part.originalFileName ?: "file_${fileIndex + 1}.bin"
+                                        val mimeType = part.contentType?.toString() ?: "application/octet-stream"
+                                        val rawRelPath = relativePaths.getOrNull(fileIndex) ?: originalName
+                                        fileIndex++
+
+                                        val buffer = ByteArrayOutputStream()
+                                        var fileBytes = 0L
+                                        var exceeded = false
+                                        part.streamProvider().use { input ->
+                                            val chunk = ByteArray(16 * 1024)
+                                            while (true) {
+                                                val read = input.read(chunk)
+                                                if (read == -1) break
+                                                fileBytes += read
+                                                totalFolderBytes += read
+                                                if (fileBytes > ChatRepository.MAX_SINGLE_FILE_BYTES) {
+                                                    errorStatus = HttpStatusCode.PayloadTooLarge
+                                                    errorMessage = "File '$originalName' exceeds 50 MB limit"
+                                                    exceeded = true
+                                                    break
+                                                }
+                                                if (totalFolderBytes > ChatRepository.MAX_FOLDER_TOTAL_BYTES) {
+                                                    errorStatus = HttpStatusCode.PayloadTooLarge
+                                                    errorMessage = "Total upload exceeds 200 MB limit"
+                                                    exceeded = true
+                                                    break
+                                                }
+                                                buffer.write(chunk, 0, read)
+                                            }
+                                        }
+
+                                        if (!exceeded) {
+                                            val entry = repository.storeEncryptedBatchFile(
+                                                rawRelativePath = rawRelPath,
+                                                originalFileName = originalName,
+                                                mimeType = mimeType,
+                                                rawBytes = buffer.toByteArray()
+                                            )
+                                            storedEntries.add(entry)
+                                        }
+                                    }
+                                    else -> Unit
+                                }
+                                part.dispose()
+                            }
+                        } catch (e: Exception) {
+                            errorStatus = HttpStatusCode.InternalServerError
+                            errorMessage = e.message ?: "Batch upload failed"
+                        }
+
+                        if (errorMessage != null) {
+                            storedEntries.forEach { repository.deleteEncryptedFileQuietly(it.fileId) }
+                            call.respond(errorStatus, ErrorResponse(errorMessage!!))
+                            return@post
+                        }
+
+                        if (storedEntries.isEmpty()) {
+                            call.respond(HttpStatusCode.BadRequest, ErrorResponse("No files uploaded"))
+                            return@post
+                        }
+
+                        val derivedFolderName = folderName.ifBlank {
+                            if (isBatch) {
+                                "Selected Files (${storedEntries.size})"
+                            } else {
+                                storedEntries.first().relativePath.substringBefore('/').ifBlank { "Folder" }
+                            }
+                        }
+
+                        val created = repository.finalizeFolderMessage(
+                            senderId = session.clientId,
+                            senderLabel = senderLabel,
+                            folderName = derivedFolderName,
+                            isBatch = isBatch,
+                            entries = storedEntries
+                        )
+                        call.respond(HttpStatusCode.Created, created)
+                    }
+
+                    // Single File Download (supports standalone files & entries inside folders)
                     get("/api/files/download/{id}") {
                         if (requireAuth(call) == null) return@get
                         val fileId = call.parameters["id"].orEmpty()
@@ -408,6 +535,32 @@ class LocalChatServer(
                             ContentType.Application.OctetStream
                         }
                         call.respondBytes(payload.bytes, contentType)
+                    }
+
+                    // Streaming ZIP Download for Folders & Multi-file Batches
+                    get("/api/folders/{folderId}/zip") {
+                        if (requireAuth(call) == null) return@get
+                        val folderId = call.parameters["folderId"].orEmpty()
+                        val manifest = repository.loadFolderManifest(folderId)
+                        if (manifest == null) {
+                            call.respond(HttpStatusCode.NotFound, ErrorResponse("Folder not found"))
+                            return@get
+                        }
+                        val zipBase = repository.sanitizeFileName(manifest.folderName)
+                            .ifBlank { "wifichat_folder" }
+                        val zipFileName = if (zipBase.lowercase().endsWith(".zip")) zipBase else "$zipBase.zip"
+                        val encodedName = URLEncoder.encode(zipFileName, "UTF-8").replace("+", "%20")
+
+                        call.response.header(
+                            HttpHeaders.ContentDisposition,
+                            ContentDisposition.Attachment
+                                .withParameter(ContentDisposition.Parameters.FileName, zipFileName)
+                                .toString() + "; filename*=UTF-8''$encodedName"
+                        )
+
+                        call.respondOutputStream(ContentType.parse("application/zip")) {
+                            repository.writeFolderZipToStream(folderId, this)
+                        }
                     }
 
                     // WebSocket endpoint (protected)

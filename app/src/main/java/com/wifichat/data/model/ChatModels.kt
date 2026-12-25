@@ -3,11 +3,30 @@ package com.wifichat.data.model
 import kotlinx.serialization.Serializable
 
 @Serializable
+data class FolderFileEntry(
+    val fileId: String,
+    val relativePath: String,
+    val fileName: String,
+    val size: Long,
+    val mimeType: String
+)
+
+@Serializable
+data class FolderManifest(
+    val folderId: String,
+    val folderName: String,
+    val isBatch: Boolean = false,
+    val totalFiles: Int,
+    val totalSize: Long,
+    val files: List<FolderFileEntry>
+)
+
+@Serializable
 data class ChatMessageDto(
     val id: String,
     val senderId: String,
     val senderLabel: String,
-    val type: String, // "text" | "code" | "file"
+    val type: String, // "text" | "code" | "file" | "folder"
     val content: String,
     val fileId: String? = null,
     val fileName: String? = null,
@@ -59,7 +78,7 @@ data class ErrorResponse(
 
 @Serializable
 data class WsEvent(
-    val event: String, // "message_created" | "message_updated" | "message_deleted" | "connected" | "pong" | "error" | "session_revoked"
+    val event: String,
     val message: ChatMessageDto? = null,
     val messageId: String? = null,
     val clientId: String? = null,
@@ -80,6 +99,14 @@ data class LogEntry(
     val timestamp: Long,
     val level: String,
     val message: String
+)
+
+data class UploadProgress(
+    val label: String,
+    val completedFiles: Int,
+    val totalFiles: Int,
+    val transferredBytes: Long = 0L,
+    val totalBytes: Long = 0L
 )
 
 data class ServerState(

@@ -5,15 +5,22 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.wifichat.WIFIChatApp
 import com.wifichat.data.model.ChatMessageDto
+import com.wifichat.data.model.FolderFileEntry
 import com.wifichat.data.model.LogEntry
 import com.wifichat.data.model.ServerState
+import com.wifichat.data.model.UploadProgress
+import com.wifichat.data.repository.ChatRepository
 import com.wifichat.network.NetworkUtils
 import com.wifichat.service.ChatServerService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -38,8 +45,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
 
+    private val _uploadProgress = MutableStateFlow<UploadProgress?>(null)
+    val uploadProgress: StateFlow<UploadProgress?> = _uploadProgress.asStateFlow()
+
     private val _usingDefaultPassword = MutableStateFlow(repository.prefs.isUsingDefaultPassword())
     val usingDefaultPassword: StateFlow<Boolean> = _usingDefaultPassword.asStateFlow()
+
+    private var activeUploadJob: Job? = null
 
     init {
         refreshNetworkIp()
@@ -96,31 +108,194 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun cancelCurrentUpload() {
+        activeUploadJob?.cancel()
+        activeUploadJob = null
+        _uploadProgress.value = null
+        showBanner("Upload canceled")
+    }
+
     fun sendFileFromUri(context: Context, uri: Uri) {
-        viewModelScope.launch {
+        sendMultipleFilesFromUris(context, listOf(uri))
+    }
+
+    fun sendMultipleFilesFromUris(context: Context, uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        if (uris.size > ChatRepository.MAX_FOLDER_FILES) {
+            showBanner("Max ${ChatRepository.MAX_FOLDER_FILES} files per batch")
+            return
+        }
+
+        activeUploadJob?.cancel()
+        activeUploadJob = viewModelScope.launch {
+            val storedEntries = mutableListOf<FolderFileEntry>()
             try {
-                val (fileName, mimeType, bytes) = withContext(Dispatchers.IO) {
-                    val resolver = context.contentResolver
-                    val name = queryFileName(resolver, uri) ?: "file_${System.currentTimeMillis()}"
-                    val mime = resolver.getType(uri) ?: "application/octet-stream"
-                    val data = resolver.openInputStream(uri)?.use { it.readBytes() }
-                        ?: throw IllegalStateException("Cannot open selected file")
-                    if (data.size > 50 * 1024 * 1024) {
-                        throw IllegalArgumentException("File exceeds 50 MB limit")
+                if (uris.size == 1) {
+                    val uri = uris.first()
+                    _uploadProgress.value = UploadProgress("Encrypting file...", 0, 1)
+                    val (fileName, mimeType, bytes) = withContext(Dispatchers.IO) {
+                        readUriBytes(context.contentResolver, uri)
                     }
-                    Triple(name, mime, data)
+                    repository.saveEncryptedFileAndCreateMessage(
+                        senderId = repository.hostClientId,
+                        senderLabel = repository.prefs.getHostLabel(),
+                        originalFileName = fileName,
+                        mimeType = mimeType,
+                        rawBytes = bytes
+                    )
+                    showBanner("Encrypted & sent: $fileName")
+                } else {
+                    var totalBytes = 0L
+                    _uploadProgress.value = UploadProgress("Sending ${uris.size} files...", 0, uris.size)
+                    withContext(Dispatchers.IO) {
+                        for ((index, uri) in uris.withIndex()) {
+                            ensureActive()
+                            val (fileName, mimeType, bytes) = readUriBytes(context.contentResolver, uri)
+                            totalBytes += bytes.size.toLong()
+                            if (totalBytes > ChatRepository.MAX_FOLDER_TOTAL_BYTES) {
+                                throw IllegalArgumentException("Batch exceeds 200 MB limit")
+                            }
+                            val entry = repository.storeEncryptedBatchFile(
+                                rawRelativePath = fileName,
+                                originalFileName = fileName,
+                                mimeType = mimeType,
+                                rawBytes = bytes
+                            )
+                            storedEntries.add(entry)
+                            _uploadProgress.value = UploadProgress(
+                                label = "Encrypting ${index + 1}/${uris.size}: $fileName",
+                                completedFiles = index + 1,
+                                totalFiles = uris.size,
+                                transferredBytes = totalBytes
+                            )
+                        }
+                    }
+                    repository.finalizeFolderMessage(
+                        senderId = repository.hostClientId,
+                        senderLabel = repository.prefs.getHostLabel(),
+                        folderName = "Selected Files (${storedEntries.size})",
+                        isBatch = true,
+                        entries = storedEntries
+                    )
+                    showBanner("Sent ${storedEntries.size} files")
                 }
-                repository.saveEncryptedFileAndCreateMessage(
+            } catch (_: CancellationException) {
+                storedEntries.forEach { repository.deleteEncryptedFileQuietly(it.fileId) }
+            } catch (e: Exception) {
+                storedEntries.forEach { repository.deleteEncryptedFileQuietly(it.fileId) }
+                repository.addLog("ERROR", "Upload failed: ${e.message}")
+                showBanner("Upload error: ${e.message}")
+            } finally {
+                _uploadProgress.value = null
+                activeUploadJob = null
+            }
+        }
+    }
+
+    fun sendFolderFromTreeUri(context: Context, treeUri: Uri) {
+        activeUploadJob?.cancel()
+        activeUploadJob = viewModelScope.launch {
+            val storedEntries = mutableListOf<FolderFileEntry>()
+            try {
+                val rootDoc = DocumentFile.fromTreeUri(context, treeUri)
+                    ?: throw IllegalStateException("Cannot access selected folder")
+                val rootName = rootDoc.name?.takeIf { it.isNotBlank() } ?: "SharedFolder"
+
+                _uploadProgress.value = UploadProgress("Scanning $rootName...", 0, 1)
+
+                val collected = mutableListOf<Pair<String, DocumentFile>>()
+                withContext(Dispatchers.IO) {
+                    collectFolderFiles(
+                        doc = rootDoc,
+                        currentPath = rootName,
+                        depth = 0,
+                        out = collected
+                    )
+                }
+
+                if (collected.isEmpty()) {
+                    throw IllegalStateException("Selected folder is empty")
+                }
+
+                var totalBytes = 0L
+                val totalCount = collected.size
+                _uploadProgress.value = UploadProgress("Sending $rootName (0/$totalCount)", 0, totalCount)
+
+                withContext(Dispatchers.IO) {
+                    val resolver = context.contentResolver
+                    for ((index, pair) in collected.withIndex()) {
+                        ensureActive()
+                        val (relPath, fileDoc) = pair
+                        val fileName = fileDoc.name ?: "file_${index + 1}.bin"
+                        val mimeType = fileDoc.type ?: resolver.getType(fileDoc.uri) ?: "application/octet-stream"
+                        val bytes = resolver.openInputStream(fileDoc.uri)?.use { it.readBytes() }
+                            ?: throw IllegalStateException("Cannot read $fileName")
+                        if (bytes.size.toLong() > ChatRepository.MAX_SINGLE_FILE_BYTES) {
+                            throw IllegalArgumentException("'$fileName' exceeds 50 MB limit")
+                        }
+                        totalBytes += bytes.size.toLong()
+                        if (totalBytes > ChatRepository.MAX_FOLDER_TOTAL_BYTES) {
+                            throw IllegalArgumentException("Folder exceeds 200 MB limit")
+                        }
+
+                        val entry = repository.storeEncryptedBatchFile(
+                            rawRelativePath = relPath,
+                            originalFileName = fileName,
+                            mimeType = mimeType,
+                            rawBytes = bytes
+                        )
+                        storedEntries.add(entry)
+                        _uploadProgress.value = UploadProgress(
+                            label = "$rootName (${index + 1}/$totalCount)",
+                            completedFiles = index + 1,
+                            totalFiles = totalCount,
+                            transferredBytes = totalBytes
+                        )
+                    }
+                }
+
+                repository.finalizeFolderMessage(
                     senderId = repository.hostClientId,
                     senderLabel = repository.prefs.getHostLabel(),
-                    originalFileName = fileName,
-                    mimeType = mimeType,
-                    rawBytes = bytes
+                    folderName = rootName,
+                    isBatch = false,
+                    entries = storedEntries
                 )
-                showBanner("Encrypted & sent: $fileName")
+                showBanner("Sent folder '$rootName' (${storedEntries.size} files)")
+            } catch (_: CancellationException) {
+                storedEntries.forEach { repository.deleteEncryptedFileQuietly(it.fileId) }
             } catch (e: Exception) {
-                repository.addLog("ERROR", "File upload failed: ${e.message}")
-                showBanner("File error: ${e.message}")
+                storedEntries.forEach { repository.deleteEncryptedFileQuietly(it.fileId) }
+                repository.addLog("ERROR", "Folder upload failed: ${e.message}")
+                showBanner("Folder error: ${e.message}")
+            } finally {
+                _uploadProgress.value = null
+                activeUploadJob = null
+            }
+        }
+    }
+
+    private fun collectFolderFiles(
+        doc: DocumentFile,
+        currentPath: String,
+        depth: Int,
+        out: MutableList<Pair<String, DocumentFile>>
+    ) {
+        if (depth > ChatRepository.MAX_FOLDER_DEPTH) return
+        if (out.size >= ChatRepository.MAX_FOLDER_FILES) {
+            throw IllegalArgumentException("Folder exceeds ${ChatRepository.MAX_FOLDER_FILES} files limit")
+        }
+        val children = doc.listFiles()
+        for (child in children) {
+            val name = child.name ?: continue
+            val childPath = "$currentPath/$name"
+            if (child.isDirectory) {
+                collectFolderFiles(child, childPath, depth + 1, out)
+            } else if (child.isFile) {
+                if (out.size >= ChatRepository.MAX_FOLDER_FILES) {
+                    throw IllegalArgumentException("Folder exceeds ${ChatRepository.MAX_FOLDER_FILES} files limit")
+                }
+                out.add(childPath to child)
             }
         }
     }
@@ -139,6 +314,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 repository.addLog("ERROR", "File save failed: ${e.message}")
                 showBanner("Save failed: ${e.message}")
+            }
+        }
+    }
+
+    fun exportFolderZip(context: Context, folderId: String, targetUri: Uri) {
+        viewModelScope.launch {
+            try {
+                val manifest = withContext(Dispatchers.IO) {
+                    val out = context.contentResolver.openOutputStream(targetUri)
+                        ?: throw IllegalStateException("Cannot write ZIP file")
+                    repository.writeFolderZipToStream(folderId, out)
+                } ?: throw IllegalStateException("Folder not found")
+                showBanner("Saved ZIP: ${manifest.folderName}.zip")
+            } catch (e: Exception) {
+                repository.addLog("ERROR", "ZIP export failed: ${e.message}")
+                showBanner("ZIP export failed: ${e.message}")
             }
         }
     }
@@ -195,6 +386,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun showBanner(msg: String) {
         _statusBanner.value = msg
+    }
+
+    private fun readUriBytes(resolver: ContentResolver, uri: Uri): Triple<String, String, ByteArray> {
+        val name = queryFileName(resolver, uri) ?: "file_${System.currentTimeMillis()}"
+        val mime = resolver.getType(uri) ?: "application/octet-stream"
+        val data = resolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: throw IllegalStateException("Cannot open selected file")
+        if (data.size.toLong() > ChatRepository.MAX_SINGLE_FILE_BYTES) {
+            throw IllegalArgumentException("'$name' exceeds 50 MB limit")
+        }
+        return Triple(name, mime, data)
     }
 
     private fun queryFileName(resolver: ContentResolver, uri: Uri): String? {

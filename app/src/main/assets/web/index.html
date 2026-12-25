@@ -64,7 +64,10 @@
     <div id="upload-progress-wrap" class="upload-bar-wrap hidden">
       <div class="upload-bar-meta">
         <span id="upload-file-name">Uploading...</span>
-        <span id="upload-percent">0%</span>
+        <div class="upload-meta-right">
+          <span id="upload-percent">0%</span>
+          <button id="upload-cancel-btn" type="button" class="btn-cancel-upload">لغو</button>
+        </div>
       </div>
       <div class="upload-track">
         <div id="upload-bar-fill" class="upload-fill" style="width: 0%"></div>
@@ -85,9 +88,14 @@
         </button>
 
         <label class="chip-btn file-btn" for="file-input">
-          📎 ارسال فایل
-          <input id="file-input" type="file" hidden />
+          📎 انتخاب چند فایل
+          <input id="file-input" type="file" multiple hidden />
         </label>
+
+        <button id="folder-trigger-btn" type="button" class="chip-btn folder-btn">
+          📁 انتخاب پوشه
+        </button>
+        <input id="folder-input" type="file" webkitdirectory directory multiple hidden />
 
         <span id="transport-hint" class="transport-hint">WS</span>
       </div>

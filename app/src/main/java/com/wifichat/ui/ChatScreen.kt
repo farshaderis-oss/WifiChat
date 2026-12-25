@@ -8,7 +8,6 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,9 +33,13 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.Button
@@ -46,10 +49,13 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -64,10 +70,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wifichat.data.model.ChatMessageDto
+import com.wifichat.data.model.FolderManifest
+import com.wifichat.data.model.UploadProgress
 import com.wifichat.ui.theme.AccentBlue
 import com.wifichat.ui.theme.AccentEmerald
 import com.wifichat.ui.theme.DownloadCardDark
@@ -85,11 +94,16 @@ fun ChatScreen(
     messages: List<ChatMessageDto>,
     hostClientId: String,
     darkTheme: Boolean,
+    uploadProgress: UploadProgress?,
+    parseFolderManifest: (String) -> FolderManifest?,
     onSend: (content: String, type: String) -> Unit,
     onEdit: (id: String, newContent: String, type: String) -> Unit,
     onDelete: (id: String) -> Unit,
-    onPickFile: (Uri) -> Unit,
-    onSaveFile: (fileId: String, targetUri: Uri) -> Unit
+    onPickFiles: (List<Uri>) -> Unit,
+    onPickFolder: (Uri) -> Unit,
+    onCancelUpload: () -> Unit,
+    onSaveFile: (fileId: String, targetUri: Uri) -> Unit,
+    onSaveFolderZip: (folderId: String, targetUri: Uri) -> Unit
 ) {
     val context = LocalContext.current
     val listState = rememberLazyListState()
@@ -98,11 +112,18 @@ fun ChatScreen(
     var isCodeMode by remember { mutableStateOf(false) }
     var editingMessage by remember { mutableStateOf<ChatMessageDto?>(null) }
     var pendingSaveFileId by remember { mutableStateOf<String?>(null) }
+    var pendingSaveZipFolderId by remember { mutableStateOf<String?>(null) }
 
-    val filePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
+    val multiFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) onPickFiles(uris)
+    }
+
+    val folderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
-        if (uri != null) onPickFile(uri)
+        if (uri != null) onPickFolder(uri)
     }
 
     val saveFileLauncher = rememberLauncherForActivityResult(
@@ -112,6 +133,16 @@ fun ChatScreen(
         pendingSaveFileId = null
         if (uri != null && fileId != null) {
             onSaveFile(fileId, uri)
+        }
+    }
+
+    val saveZipLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        val folderId = pendingSaveZipFolderId
+        pendingSaveZipFolderId = null
+        if (uri != null && folderId != null) {
+            onSaveFolderZip(folderId, uri)
         }
     }
 
@@ -154,6 +185,7 @@ fun ChatScreen(
                     message = msg,
                     isOutgoing = isMine,
                     darkTheme = darkTheme,
+                    parseFolderManifest = parseFolderManifest,
                     onCopy = {
                         copyToClipboard(context, msg.content)
                     },
@@ -175,8 +207,48 @@ fun ChatScreen(
                     onDownloadFile = { fileId, fileName ->
                         pendingSaveFileId = fileId
                         saveFileLauncher.launch(fileName)
+                    },
+                    onDownloadFolderZip = { folderId, folderName ->
+                        pendingSaveZipFolderId = folderId
+                        val safeZip = if (folderName.lowercase().endsWith(".zip")) folderName else "$folderName.zip"
+                        saveZipLauncher.launch(safeZip)
                     }
                 )
+            }
+        }
+
+        // Upload Progress Bar
+        uploadProgress?.let { progress ->
+            val fraction = if (progress.totalFiles > 0) {
+                progress.completedFiles.toFloat() / progress.totalFiles.toFloat()
+            } else 0f
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = progress.label,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AccentEmerald,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onCancelUpload) {
+                            Text("Cancel", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                    LinearProgressIndicator(
+                        progress = { fraction.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
         }
 
@@ -236,11 +308,18 @@ fun ChatScreen(
                         }
                     )
                     Spacer(modifier = Modifier.weight(1f))
-                    IconButton(onClick = { filePicker.launch(arrayOf("*/*")) }) {
+                    IconButton(onClick = { multiFilePicker.launch(arrayOf("*/*")) }) {
                         Icon(
                             Icons.Default.AttachFile,
-                            contentDescription = "Send file",
+                            contentDescription = "Send one or more files",
                             tint = AccentBlue
+                        )
+                    }
+                    IconButton(onClick = { folderPicker.launch(null) }) {
+                        Icon(
+                            Icons.Default.CreateNewFolder,
+                            contentDescription = "Send folder",
+                            tint = AccentEmerald
                         )
                     }
                 }
@@ -308,17 +387,21 @@ private fun MessageBubble(
     message: ChatMessageDto,
     isOutgoing: Boolean,
     darkTheme: Boolean,
+    parseFolderManifest: (String) -> FolderManifest?,
     onCopy: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onPasteToComposer: () -> Unit,
-    onDownloadFile: (fileId: String, fileName: String) -> Unit
+    onDownloadFile: (fileId: String, fileName: String) -> Unit,
+    onDownloadFolderZip: (folderId: String, folderName: String) -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    var folderExpanded by remember { mutableStateOf(false) }
 
+    val isFileOrFolder = message.type == "file" || message.type == "folder"
     val bubbleBg = when {
-        message.type == "file" && isOutgoing -> if (darkTheme) UploadCardDark else Color(0xFFD1FAE5)
-        message.type == "file" && !isOutgoing -> if (darkTheme) DownloadCardDark else Color(0xFFE0F2FE)
+        isFileOrFolder && isOutgoing -> if (darkTheme) UploadCardDark else Color(0xFFD1FAE5)
+        isFileOrFolder && !isOutgoing -> if (darkTheme) DownloadCardDark else Color(0xFFE0F2FE)
         isOutgoing -> if (darkTheme) OutgoingBubbleDark else Color(0xFFDCFCE7)
         else -> if (darkTheme) IncomingBubbleDark else Color(0xFFFFFFFF)
     }
@@ -334,7 +417,7 @@ private fun MessageBubble(
             color = bubbleBg,
             shape = RoundedCornerShape(14.dp),
             border = BorderStroke(1.dp, borderColor.copy(alpha = 0.45f)),
-            modifier = Modifier.widthIn(max = 330.dp)
+            modifier = Modifier.widthIn(max = 335.dp)
         ) {
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                 // Header row with sender label + 3-dot menu
@@ -375,7 +458,7 @@ private fun MessageBubble(
                                     onCopy()
                                 }
                             )
-                            if (message.type != "file") {
+                            if (!isFileOrFolder) {
                                 DropdownMenuItem(
                                     text = { Text("ویرایش (Edit)") },
                                     leadingIcon = { Icon(Icons.Default.Edit, null) },
@@ -385,14 +468,16 @@ private fun MessageBubble(
                                     }
                                 )
                             }
-                            DropdownMenuItem(
-                                text = { Text("پیست (Paste)") },
-                                leadingIcon = { Icon(Icons.Default.ContentPaste, null) },
-                                onClick = {
-                                    menuExpanded = false
-                                    onPasteToComposer()
-                                }
-                            )
+                            if (!isFileOrFolder) {
+                                DropdownMenuItem(
+                                    text = { Text("پیست (Paste)") },
+                                    leadingIcon = { Icon(Icons.Default.ContentPaste, null) },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onPasteToComposer()
+                                    }
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text("حذف (Delete)", color = MaterialTheme.colorScheme.error) },
                                 leadingIcon = {
@@ -476,6 +561,128 @@ private fun MessageBubble(
                                 Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text("Save / Download")
+                            }
+                        }
+                    }
+                    "folder" -> {
+                        val manifest = remember(message.content) { parseFolderManifest(message.content) }
+                        if (manifest == null) {
+                            Text(
+                                text = message.fileName ?: "Folder bundle",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        } else {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FolderZip,
+                                    contentDescription = null,
+                                    tint = if (isOutgoing) AccentEmerald else AccentBlue,
+                                    modifier = Modifier.size(30.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = manifest.folderName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = "${if (manifest.isBatch) "Batch" else "Folder"} • ${manifest.totalFiles} files • ${formatBytes(manifest.totalSize)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = { onDownloadFolderZip(manifest.folderId, manifest.folderName) },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (isOutgoing) AccentEmerald else AccentBlue
+                                    ),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Default.Download, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("ZIP")
+                                }
+                                OutlinedButton(
+                                    onClick = { folderExpanded = !folderExpanded },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        if (folderExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                        null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(if (folderExpanded) "Hide" else "Files")
+                                }
+                            }
+
+                            if (folderExpanded) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Surface(
+                                    color = if (darkTheme) Color(0xFF0A101B) else Color(0xFFF8FAFC),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        manifest.files.take(60).forEach { entry ->
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = entry.relativePath,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        color = MaterialTheme.colorScheme.onSurface
+                                                    )
+                                                    Text(
+                                                        text = formatBytes(entry.size),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontSize = 10.sp,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                                IconButton(
+                                                    onClick = { onDownloadFile(entry.fileId, entry.fileName) },
+                                                    modifier = Modifier.size(28.dp)
+                                                ) {
+                                                    Icon(
+                                                        Icons.Default.Download,
+                                                        contentDescription = "Save ${entry.fileName}",
+                                                        modifier = Modifier.size(16.dp),
+                                                        tint = if (isOutgoing) AccentEmerald else AccentBlue
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        if (manifest.files.size > 60) {
+                                            Text(
+                                                text = "... and ${manifest.files.size - 60} more files (use ZIP to download all)",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

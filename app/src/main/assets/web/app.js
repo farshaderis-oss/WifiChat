@@ -3,6 +3,7 @@
 
   const LARGE_MESSAGE_BYTES = 64 * 1024; // 64 KB threshold -> HTTP POST fallback
   const MAX_RECONNECT_MS = 15000;
+  const MAX_BATCH_FILES = 250;
 
   let sessionToken = localStorage.getItem("wifichat_token") || null;
   let clientId = null;
@@ -14,8 +15,10 @@
   let reconnectAttempts = 0;
   let reconnectTimer = null;
   let pingTimer = null;
+  let activeUploadXhr = null;
 
   const messagesMap = new Map();
+  const expandedFolders = new Set();
   let openMenuId = null;
 
   // DOM Elements
@@ -38,12 +41,15 @@
   const uploadFileName = document.getElementById("upload-file-name");
   const uploadPercent = document.getElementById("upload-percent");
   const uploadBarFill = document.getElementById("upload-bar-fill");
+  const uploadCancelBtn = document.getElementById("upload-cancel-btn");
 
   const editBanner = document.getElementById("edit-banner");
   const cancelEditBtn = document.getElementById("cancel-edit-btn");
 
   const codeModeBtn = document.getElementById("code-mode-btn");
   const fileInput = document.getElementById("file-input");
+  const folderTriggerBtn = document.getElementById("folder-trigger-btn");
+  const folderInput = document.getElementById("folder-input");
   const transportHint = document.getElementById("transport-hint");
   const messageInput = document.getElementById("message-input");
   const sendBtn = document.getElementById("send-btn");
@@ -68,7 +74,7 @@
     toastEl.textContent = text;
     toastEl.classList.remove("hidden");
     clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => toastEl.classList.add("hidden"), 2200);
+    showToast._t = setTimeout(() => toastEl.classList.add("hidden"), 2800);
   }
 
   function authHeaders(extra = {}) {
@@ -174,7 +180,6 @@
     showLogin();
   });
 
-  // Load initial messages
   async function loadMessages() {
     const res = await fetch("/api/messages", {
       credentials: "same-origin",
@@ -191,7 +196,6 @@
     renderMessages(true);
   }
 
-  // WebSocket with exponential backoff + ping keep-alive
   function connectWs() {
     disconnectWs();
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -316,7 +320,6 @@
     if (!content) return;
     const type = codeMode ? "code" : "text";
 
-    // Edit existing message
     if (editingMessageId) {
       const targetId = editingMessageId;
       try {
@@ -341,7 +344,6 @@
       return;
     }
 
-    // Large text (>64 KB) uses HTTP POST directly for zero truncation
     const byteLen = new TextEncoder().encode(content).length;
     if (byteLen > LARGE_MESSAGE_BYTES || !ws || ws.readyState !== WebSocket.OPEN) {
       try {
@@ -364,7 +366,6 @@
       return;
     }
 
-    // Normal real-time WS send
     ws.send(
       JSON.stringify({
         action: "send_message",
@@ -376,25 +377,107 @@
     messageInput.value = "";
   }
 
-  // File upload with real progress bar via XMLHttpRequest
-  fileInput.addEventListener("change", () => {
-    const file = fileInput.files && fileInput.files[0];
-    if (!file) return;
-    fileInput.value = "";
+  // Cancel active upload
+  uploadCancelBtn.addEventListener("click", () => {
+    if (activeUploadXhr) {
+      activeUploadXhr.abort();
+      activeUploadXhr = null;
+      uploadProgressWrap.classList.add("hidden");
+      showToast("آپلود لغو شد");
+    }
+  });
 
+  // Single or Multi-file picker
+  fileInput.addEventListener("change", () => {
+    const files = Array.from(fileInput.files || []);
+    fileInput.value = "";
+    if (files.length === 0) return;
+
+    if (files.length === 1) {
+      uploadSingleFile(files[0]);
+    } else {
+      uploadBatchOrFolder(files, true);
+    }
+  });
+
+  // Folder picker with graceful fallback check
+  const supportsDirectoryPicker = "webkitdirectory" in document.createElement("input");
+  folderTriggerBtn.addEventListener("click", () => {
+    if (!supportsDirectoryPicker) {
+      showToast("این مرورگر از انتخاب مستقیم پوشه پشتیبانی نمی‌کند؛ از «انتخاب چند فایل» استفاده کنید.");
+      return;
+    }
+    folderInput.click();
+  });
+
+  folderInput.addEventListener("change", () => {
+    const files = Array.from(folderInput.files || []);
+    folderInput.value = "";
+    if (files.length === 0) return;
+    uploadBatchOrFolder(files, false);
+  });
+
+  function uploadSingleFile(file) {
+    if (activeUploadXhr) {
+      showToast("یک آپلود دیگر در حال انجام است");
+      return;
+    }
     const formData = new FormData();
     formData.append("senderLabel", clientLabel);
     formData.append("file", file, file.name);
 
+    sendUploadXhr("/api/files/upload", formData, file.name, `فایل ارسال شد: ${file.name}`);
+  }
+
+  function uploadBatchOrFolder(files, isBatch) {
+    if (activeUploadXhr) {
+      showToast("یک آپلود دیگر در حال انجام است");
+      return;
+    }
+    if (files.length > MAX_BATCH_FILES) {
+      showToast(`حداکثر ${MAX_BATCH_FILES} فایل در هر ارسال مجاز است.`);
+      return;
+    }
+
+    const totalBytes = files.reduce((sum, f) => sum + (f.size || 0), 0);
+    const relativePaths = files.map((f) =>
+      isBatch ? f.name : (f.webkitRelativePath || f.name)
+    );
+    const folderName = isBatch
+      ? `Selected Files (${files.length})`
+      : (relativePaths[0].split("/")[0] || "Folder");
+
+    const formData = new FormData();
+    formData.append("senderLabel", clientLabel);
+    formData.append("folderName", folderName);
+    formData.append("isBatch", String(isBatch));
+    // Send relativePaths JSON array BEFORE file parts so server maps indices reliably
+    formData.append("relativePaths", JSON.stringify(relativePaths));
+
+    files.forEach((file) => {
+      formData.append("file", file, file.name);
+    });
+
+    const label = `${isBatch ? "چند فایل" : "پوشه"}: ${folderName} (${files.length} فایل • ${formatBytes(totalBytes)})`;
+    sendUploadXhr(
+      "/api/files/upload-batch",
+      formData,
+      label,
+      `${isBatch ? "فایل‌ها ارسال شدند" : "پوشه ارسال شد"}: ${folderName} (${files.length} فایل)`
+    );
+  }
+
+  function sendUploadXhr(url, formData, progressLabel, successMsg) {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", "/api/files/upload", true);
+    activeUploadXhr = xhr;
+    xhr.open("POST", url, true);
     xhr.withCredentials = true;
     if (sessionToken) {
       xhr.setRequestHeader("Authorization", `Bearer ${sessionToken}`);
     }
 
     uploadProgressWrap.classList.remove("hidden");
-    uploadFileName.textContent = `Uploading: ${file.name}`;
+    uploadFileName.textContent = progressLabel;
     uploadPercent.textContent = "0%";
     uploadBarFill.style.width = "0%";
 
@@ -407,27 +490,41 @@
     };
 
     xhr.onload = () => {
+      activeUploadXhr = null;
       uploadProgressWrap.classList.add("hidden");
       if (xhr.status === 401) {
         showLogin("نشست منقضی شده است.");
         return;
       }
       if (xhr.status >= 200 && xhr.status < 300) {
-        showToast(`فایل ارسال شد: ${file.name}`);
+        showToast(successMsg);
       } else {
-        showToast("خطا در آپلود فایل");
+        let errText = "خطا در آپلود";
+        try {
+          const parsed = JSON.parse(xhr.responseText);
+          if (parsed && parsed.error) errText = parsed.error;
+        } catch {
+          // keep default
+        }
+        showToast(errText);
       }
     };
 
     xhr.onerror = () => {
+      activeUploadXhr = null;
       uploadProgressWrap.classList.add("hidden");
-      showToast("خطای شبکه در آپلود فایل");
+      showToast("خطای شبکه در آپلود");
+    };
+
+    xhr.onabort = () => {
+      activeUploadXhr = null;
+      uploadProgressWrap.classList.add("hidden");
     };
 
     xhr.send(formData);
-  });
+  }
 
-  // Reliable copy helper (works over HTTP LAN where Clipboard API may be restricted)
+  // Reliable copy helper (HTTP LAN safe)
   async function copyFullText(rawText) {
     try {
       if (navigator.clipboard && window.isSecureContext) {
@@ -483,18 +580,20 @@
     if (sorted.length === 0) {
       const empty = document.createElement("div");
       empty.className = "empty-state";
-      empty.textContent = "هنوز پیامی ثبت نشده است. اولین پیام یا فایل را ارسال کنید.";
+      empty.textContent = "هنوز پیامی ثبت نشده است. اولین پیام، فایل یا پوشه را ارسال کنید.";
       messagesContainer.appendChild(empty);
       return;
     }
 
     for (const msg of sorted) {
       const isOutgoing = msg.senderId === clientId;
+      const isFileOrFolder = msg.type === "file" || msg.type === "folder";
+
       const row = document.createElement("div");
       row.className = `msg-row ${isOutgoing ? "outgoing" : "incoming"}`;
 
       const bubble = document.createElement("div");
-      bubble.className = `msg-bubble ${msg.type === "file" ? "file-bubble" : ""}`;
+      bubble.className = `msg-bubble ${isFileOrFolder ? "file-bubble" : ""}`;
 
       // Header + three-dot menu
       const header = document.createElement("div");
@@ -531,7 +630,7 @@
       };
 
       addMenuItem("کپی (Copy)", () => copyFullText(msg.content));
-      if (msg.type !== "file") {
+      if (!isFileOrFolder) {
         addMenuItem("ویرایش (Edit)", () => {
           editingMessageId = msg.id;
           messageInput.value = msg.content;
@@ -543,13 +642,13 @@
           sendBtn.textContent = "ذخیره";
           messageInput.focus();
         });
+        addMenuItem("پیست (Paste)", () => {
+          messageInput.value = messageInput.value
+            ? `${messageInput.value}\n${msg.content}`
+            : msg.content;
+          messageInput.focus();
+        });
       }
-      addMenuItem("پیست (Paste)", () => {
-        messageInput.value = messageInput.value
-          ? `${messageInput.value}\n${msg.content}`
-          : msg.content;
-        messageInput.focus();
-      });
       addMenuItem(
         "حذف (Delete)",
         async () => {
@@ -596,7 +695,7 @@
 
         const pre = document.createElement("pre");
         const code = document.createElement("code");
-        code.textContent = msg.content; // Safe textContent preserves raw whitespace without XSS
+        code.textContent = msg.content;
         pre.appendChild(code);
 
         wrap.appendChild(toolbar);
@@ -636,6 +735,108 @@
         card.appendChild(iconBox);
         card.appendChild(meta);
         bubble.appendChild(card);
+      } else if (msg.type === "folder") {
+        let manifest = null;
+        try {
+          manifest = JSON.parse(msg.content);
+        } catch {
+          manifest = null;
+        }
+
+        if (!manifest) {
+          const fallback = document.createElement("div");
+          fallback.className = "file-name";
+          fallback.textContent = msg.fileName || "Folder";
+          bubble.appendChild(fallback);
+        } else {
+          const card = document.createElement("div");
+          card.className = "file-card";
+
+          const iconBox = document.createElement("div");
+          iconBox.className = "file-icon-box";
+          iconBox.textContent = manifest.isBatch ? "🗂️" : "📁";
+
+          const meta = document.createElement("div");
+          meta.className = "file-meta";
+
+          const fName = document.createElement("div");
+          fName.className = "file-name";
+          fName.textContent = manifest.folderName || msg.fileName || "Folder";
+
+          const fSub = document.createElement("div");
+          fSub.className = "file-sub";
+          const kind = manifest.isBatch ? "چند فایل" : "پوشه";
+          fSub.textContent = `${kind} • ${manifest.totalFiles} فایل • ${formatBytes(manifest.totalSize)}`;
+
+          meta.appendChild(fName);
+          meta.appendChild(fSub);
+          card.appendChild(iconBox);
+          card.appendChild(meta);
+          bubble.appendChild(card);
+
+          const actions = document.createElement("div");
+          actions.className = "folder-actions";
+
+          const zipLink = document.createElement("a");
+          zipLink.className = "file-download-btn";
+          zipLink.href = `/api/folders/${encodeURIComponent(manifest.folderId)}/zip`;
+          zipLink.setAttribute("download", `${manifest.folderName || "folder"}.zip`);
+          zipLink.textContent = "دانلود همه (ZIP)";
+          actions.appendChild(zipLink);
+
+          const isExpanded = expandedFolders.has(msg.id);
+          const toggleBtn = document.createElement("button");
+          toggleBtn.type = "button";
+          toggleBtn.className = "folder-toggle-btn";
+          toggleBtn.textContent = isExpanded ? "بستن لیست" : `نمایش فایل‌ها (${manifest.totalFiles})`;
+          toggleBtn.addEventListener("click", () => {
+            if (expandedFolders.has(msg.id)) expandedFolders.delete(msg.id);
+            else expandedFolders.add(msg.id);
+            renderMessages(false);
+          });
+          actions.appendChild(toggleBtn);
+          bubble.appendChild(actions);
+
+          if (isExpanded && Array.isArray(manifest.files)) {
+            const listEl = document.createElement("div");
+            listEl.className = "folder-file-list";
+
+            manifest.files.slice(0, 100).forEach((entry) => {
+              const itemRow = document.createElement("div");
+              itemRow.className = "folder-item-row";
+
+              const pathEl = document.createElement("span");
+              pathEl.className = "folder-item-path";
+              pathEl.textContent = entry.relativePath || entry.fileName;
+              pathEl.title = entry.relativePath || entry.fileName;
+
+              const sizeEl = document.createElement("span");
+              sizeEl.className = "folder-item-size";
+              sizeEl.textContent = formatBytes(entry.size);
+
+              const dlEl = document.createElement("a");
+              dlEl.className = "folder-item-dl";
+              dlEl.href = `/api/files/download/${encodeURIComponent(entry.fileId)}`;
+              dlEl.setAttribute("download", entry.fileName || "file.bin");
+              dlEl.textContent = "⬇️";
+              dlEl.title = "دانلود این فایل";
+
+              itemRow.appendChild(pathEl);
+              itemRow.appendChild(sizeEl);
+              itemRow.appendChild(dlEl);
+              listEl.appendChild(itemRow);
+            });
+
+            if (manifest.files.length > 100) {
+              const more = document.createElement("div");
+              more.className = "file-sub";
+              more.textContent = `... و ${manifest.files.length - 100} فایل دیگر (برای دریافت همه از دکمه ZIP استفاده کنید).`;
+              listEl.appendChild(more);
+            }
+
+            bubble.appendChild(listEl);
+          }
+        }
       } else {
         const textDiv = document.createElement("div");
         textDiv.className = "msg-text";
