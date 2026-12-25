@@ -11,6 +11,8 @@ import com.wifichat.data.model.ServerState
 import com.wifichat.data.model.WsEvent
 import com.wifichat.security.AesGcmCrypto
 import com.wifichat.security.HostPreferences
+import com.wifichat.security.KeystoreManager
+import com.wifichat.security.PostQuantumCryptoManager
 import com.wifichat.security.RateLimiter
 import com.wifichat.security.SessionManager
 import kotlinx.coroutines.Dispatchers
@@ -28,15 +30,19 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.OutputStream
+import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 /**
- * Single source of truth coordinating Room persistence, AES-256-GCM encryption at rest,
- * encrypted single/multi-file/folder storage, streaming ZIP export, session/rate-limit state,
- * live logs, and real-time WebSocket event fan-out.
+ * Single source of truth for WIFIChat v2:
+ * - Room persistence with field-level AES-256-GCM + AAD encryption (key wrapped in Android Keystore)
+ * - Encrypted single/multi-file/folder storage + streaming ZIP export
+ * - Mutual Device Pairing & Approval with 6-digit SAS (derived via X25519 + ML-KEM-768 + HKDF-SHA256)
+ * - Per-device & global session revocation + brute-force rate limiter
+ * - Real-time WebSocket event fan-out & live logs
  */
 class ChatRepository(context: Context) {
     private val appContext = context.applicationContext
@@ -50,8 +56,8 @@ class ChatRepository(context: Context) {
     val hostClientId = "host-android"
 
     companion object {
-        const val MAX_SINGLE_FILE_BYTES = 50L * 1024L * 1024L // 50 MB per file
-        const val MAX_FOLDER_TOTAL_BYTES = 200L * 1024L * 1024L // 200 MB per folder/batch
+        const val MAX_SINGLE_FILE_BYTES = 50L * 1024L * 1024L
+        const val MAX_FOLDER_TOTAL_BYTES = 200L * 1024L * 1024L
         const val MAX_FOLDER_FILES = 250
         const val MAX_FOLDER_DEPTH = 8
     }
@@ -68,11 +74,92 @@ class ChatRepository(context: Context) {
     private val _wsEvents = MutableSharedFlow<WsEvent>(extraBufferCapacity = 128)
     val wsEvents: SharedFlow<WsEvent> = _wsEvents.asSharedFlow()
 
-    private val _serverState = MutableStateFlow(ServerState(port = prefs.getPort()))
+    private val _serverState = MutableStateFlow(
+        ServerState(
+            port = prefs.getPort(),
+            tunnelUrl = prefs.getTunnelUrl()
+        )
+    )
     val serverState: StateFlow<ServerState> = _serverState.asStateFlow()
 
     private val _logs = MutableStateFlow<List<LogEntry>>(emptyList())
     val logs: StateFlow<List<LogEntry>> = _logs.asStateFlow()
+
+    private val _pendingPairings = MutableStateFlow<List<SessionManager.PairingRequest>>(emptyList())
+    val pendingPairings: StateFlow<List<SessionManager.PairingRequest>> = _pendingPairings.asStateFlow()
+
+    private val _approvedDevices = MutableStateFlow<List<SessionManager.Session>>(emptyList())
+    val approvedDevices: StateFlow<List<SessionManager.Session>> = _approvedDevices.asStateFlow()
+
+    val isHardwareKeystoreBacked: Boolean = KeystoreManager.isHardwareBacked()
+
+    private val _pqcSelfTestPassed = MutableStateFlow<Boolean?>(null)
+    val pqcSelfTestPassed: StateFlow<Boolean?> = _pqcSelfTestPassed.asStateFlow()
+
+    fun runPqcSelfTest(): Boolean {
+        val ok = PostQuantumCryptoManager.runSelfTest()
+        _pqcSelfTestPassed.value = ok
+        addLog(
+            if (ok) "INFO" else "ERROR",
+            "PQC Self-Test (${PostQuantumCryptoManager.SUITE_NAME}): ${if (ok) "PASSED" else "FAILED"}"
+        )
+        return ok
+    }
+
+    fun refreshPairingAndSessionLists() {
+        _pendingPairings.value = sessionManager.listPendingPairings()
+        _approvedDevices.value = sessionManager.listActiveSessions()
+        updateServerState { it.copy(activeSessions = _approvedDevices.value.size) }
+    }
+
+    fun createPairingRequest(remoteIp: String, clientLabel: String, channel: String): SessionManager.PairingRequest {
+        val req = sessionManager.createPairingRequest(remoteIp, clientLabel, channel)
+        refreshPairingAndSessionLists()
+        addLog("INFO", "Pairing requested: ${req.clientLabel} via $channel ($remoteIp) • SAS=${req.sasCode}")
+        return req
+    }
+
+    fun approvePairing(pairingId: String): SessionManager.Session? {
+        val session = sessionManager.approvePairing(pairingId)
+        refreshPairingAndSessionLists()
+        if (session != null) {
+            addLog("INFO", "Device APPROVED: ${session.clientLabel} (${session.channel})")
+        }
+        return session
+    }
+
+    fun rejectPairing(pairingId: String): Boolean {
+        val ok = sessionManager.rejectPairing(pairingId)
+        refreshPairingAndSessionLists()
+        if (ok) {
+            addLog("WARN", "Device pairing REJECTED ($pairingId)")
+        }
+        return ok
+    }
+
+    suspend fun revokeDevice(clientId: String) {
+        val removed = sessionManager.revokeByClientId(clientId)
+        refreshPairingAndSessionLists()
+        if (removed) {
+            _wsEvents.emit(
+                WsEvent(
+                    event = "session_revoked",
+                    clientId = clientId,
+                    detail = "Device revoked by host"
+                )
+            )
+            addLog("WARN", "Revoked device session ($clientId)")
+        }
+    }
+
+    suspend fun revokeAllSessions() {
+        val count = sessionManager.revokeAll()
+        refreshPairingAndSessionLists()
+        _wsEvents.emit(WsEvent(event = "session_revoked", detail = "All sessions revoked by host"))
+        addLog("WARN", "Revoked all active sessions ($count)")
+    }
+
+    private fun messageAad(id: String): ByteArray = "wifichat-msg:$id".toByteArray(StandardCharsets.UTF_8)
 
     fun observeMessages(): Flow<List<ChatMessageDto>> {
         return dao.observeActiveMessages().map { list ->
@@ -98,7 +185,7 @@ class ChatRepository(context: Context) {
         val id = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
         val key = prefs.getEncryptionKey()
-        val encryptedContent = AesGcmCrypto.encryptText(content, key)
+        val encryptedContent = AesGcmCrypto.encryptText(content, key, messageAad(id))
 
         val entity = MessageEntity(
             id = id,
@@ -133,7 +220,7 @@ class ChatRepository(context: Context) {
             else -> existing.type
         }
         val editedAt = System.currentTimeMillis()
-        val encrypted = AesGcmCrypto.encryptText(newContent, prefs.getEncryptionKey())
+        val encrypted = AesGcmCrypto.encryptText(newContent, prefs.getEncryptionKey(), messageAad(id))
         val updatedRows = dao.updateContent(id, encrypted, resolvedType, editedAt)
         if (updatedRows == 0) return@withContext null
 
@@ -185,7 +272,7 @@ class ChatRepository(context: Context) {
         val encryptedBytes = AesGcmCrypto.encryptBytes(rawBytes, key)
         File(encryptedFilesDir, "$fileId.enc").writeBytes(encryptedBytes)
 
-        val encryptedCaption = AesGcmCrypto.encryptText(sanitizedName, key)
+        val encryptedCaption = AesGcmCrypto.encryptText(sanitizedName, key, messageAad(messageId))
         val entity = MessageEntity(
             id = messageId,
             senderId = senderId,
@@ -208,10 +295,6 @@ class ChatRepository(context: Context) {
         dto
     }
 
-    /**
-     * Encrypts and stores one file belonging to a multi-file batch or folder upload.
-     * Returns the FolderFileEntry metadata to include in the manifest.
-     */
     suspend fun storeEncryptedBatchFile(
         rawRelativePath: String,
         originalFileName: String,
@@ -244,9 +327,6 @@ class ChatRepository(context: Context) {
         }
     }
 
-    /**
-     * Persists the completed folder/batch manifest message in Room and broadcasts it via WS.
-     */
     suspend fun finalizeFolderMessage(
         senderId: String,
         senderLabel: String,
@@ -271,7 +351,11 @@ class ChatRepository(context: Context) {
             files = entries
         )
         val manifestJson = jsonCodec.encodeToString(manifest)
-        val encryptedManifest = AesGcmCrypto.encryptText(manifestJson, prefs.getEncryptionKey())
+        val encryptedManifest = AesGcmCrypto.encryptText(
+            manifestJson,
+            prefs.getEncryptionKey(),
+            messageAad(messageId)
+        )
 
         val entity = MessageEntity(
             id = messageId,
@@ -311,7 +395,6 @@ class ChatRepository(context: Context) {
         val encFile = File(encryptedFilesDir, "$safeId.enc")
         if (!encFile.exists()) return@withContext null
 
-        // Check standalone file message first
         val standalone = dao.getByFileId(safeId)
         if (standalone != null && standalone.type == "file") {
             val decrypted = AesGcmCrypto.decryptBytes(encFile.readBytes(), prefs.getEncryptionKey())
@@ -322,7 +405,6 @@ class ChatRepository(context: Context) {
             )
         }
 
-        // Otherwise search inside active folder/batch manifests
         val folderMessages = dao.getActiveMessages().filter { it.type == "folder" }
         for (msg in folderMessages) {
             val manifest = parseManifestFromEntity(msg) ?: continue
@@ -346,10 +428,6 @@ class ChatRepository(context: Context) {
         parseManifestFromEntity(entity)
     }
 
-    /**
-     * Streams a decrypted folder/batch directly into a ZIP OutputStream one file at a time
-     * to keep memory usage bounded and prevent Zip Slip via sanitized relative paths.
-     */
     suspend fun writeFolderZipToStream(
         folderId: String,
         outputStream: OutputStream
@@ -371,8 +449,7 @@ class ChatRepository(context: Context) {
                 )
                 val decrypted = AesGcmCrypto.decryptBytes(encFile.readBytes(), key)
 
-                val zipEntry = ZipEntry(safePath)
-                zip.putNextEntry(zipEntry)
+                zip.putNextEntry(ZipEntry(safePath))
                 zip.write(decrypted)
                 zip.closeEntry()
             }
@@ -387,13 +464,6 @@ class ChatRepository(context: Context) {
         } catch (_: Exception) {
             null
         }
-    }
-
-    suspend fun revokeAllSessions() {
-        val count = sessionManager.revokeAll()
-        updateServerState { it.copy(activeSessions = 0) }
-        _wsEvents.emit(WsEvent(event = "session_revoked", detail = "All sessions revoked by host"))
-        addLog("WARN", "Revoked all active sessions ($count)")
     }
 
     fun updateServerState(transform: (ServerState) -> ServerState) {
@@ -417,7 +487,11 @@ class ChatRepository(context: Context) {
 
     private fun parseManifestFromEntity(entity: MessageEntity): FolderManifest? {
         return try {
-            val plain = AesGcmCrypto.decryptText(entity.content, prefs.getEncryptionKey())
+            val plain = AesGcmCrypto.decryptText(
+                entity.content,
+                prefs.getEncryptionKey(),
+                messageAad(entity.id)
+            )
             jsonCodec.decodeFromString<FolderManifest>(plain)
         } catch (_: Exception) {
             null
@@ -426,7 +500,11 @@ class ChatRepository(context: Context) {
 
     private fun decryptEntity(entity: MessageEntity): ChatMessageDto {
         val plain = try {
-            AesGcmCrypto.decryptText(entity.content, prefs.getEncryptionKey())
+            AesGcmCrypto.decryptText(
+                entity.content,
+                prefs.getEncryptionKey(),
+                messageAad(entity.id)
+            )
         } catch (_: Exception) {
             "[Decryption error]"
         }
@@ -455,10 +533,6 @@ class ChatRepository(context: Context) {
         return cleaned.ifBlank { "file_${System.currentTimeMillis()}.bin" }.take(120)
     }
 
-    /**
-     * Sanitizes a relative folder path against Path Traversal (../), null bytes,
-     * Windows drive prefixes, and excessive nesting depth.
-     */
     fun sanitizeRelativePath(rawPath: String, fallbackFileName: String): String {
         val normalized = rawPath
             .replace('\\', '/')

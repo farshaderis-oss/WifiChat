@@ -7,11 +7,14 @@ import com.wifichat.data.model.CreateMessageRequest
 import com.wifichat.data.model.ErrorResponse
 import com.wifichat.data.model.FolderFileEntry
 import com.wifichat.data.model.LoginRequest
-import com.wifichat.data.model.LoginResponse
+import com.wifichat.data.model.NetworkConfigResponse
+import com.wifichat.data.model.PairingPendingResponse
+import com.wifichat.data.model.PairingStatusResponse
 import com.wifichat.data.model.UpdateMessageRequest
 import com.wifichat.data.model.WsClientPayload
 import com.wifichat.data.model.WsEvent
 import com.wifichat.data.repository.ChatRepository
+import com.wifichat.security.PostQuantumCryptoManager
 import com.wifichat.security.SessionManager
 import io.ktor.http.ContentDisposition
 import io.ktor.http.ContentType
@@ -71,8 +74,9 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Embedded Ktor CIO HTTP + WebSocket server bound strictly to 0.0.0.0.
- * Serves the bundled web client from assets/web/ and enforces session authentication
- * on all API, file/folder upload, streaming ZIP download, and WebSocket routes.
+ * v2 adds hardened security headers (CSP), network config endpoint,
+ * Mutual Device Pairing & Approval with 6-digit SAS code (X25519 + ML-KEM-768),
+ * and targeted per-device WebSocket revocation.
  */
 class LocalChatServer(
     private val context: Context,
@@ -80,7 +84,7 @@ class LocalChatServer(
 ) {
     companion object {
         const val SESSION_COOKIE_NAME = "wifichat_session"
-        private const val MAX_TEXT_BYTES = 5 * 1024 * 1024 // 5 MB text/code limit
+        private const val MAX_TEXT_BYTES = 5 * 1024 * 1024
     }
 
     private val jsonCodec = Json {
@@ -108,8 +112,14 @@ class LocalChatServer(
                 isRunning = false,
                 ipAddress = ip,
                 port = port,
+                tunnelUrl = repository.prefs.getTunnelUrl(),
                 lastError = null
             )
+        }
+
+        // Run live PQC self-test on server boot
+        scope.launch {
+            repository.runPqcSelfTest()
         }
 
         try {
@@ -119,6 +129,10 @@ class LocalChatServer(
                     header("X-Frame-Options", "DENY")
                     header("Referrer-Policy", "no-referrer")
                     header("Cache-Control", "no-store")
+                    header(
+                        "Content-Security-Policy",
+                        "default-src 'self'; connect-src 'self' ws: wss: http: https:; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'"
+                    )
                 }
 
                 install(ContentNegotiation) {
@@ -140,7 +154,7 @@ class LocalChatServer(
                 install(WebSockets) {
                     pingPeriod = Duration.ofSeconds(15)
                     timeout = Duration.ofSeconds(30)
-                    maxFrameSize = 16L * 1024L * 1024L // 16 MB for large code blocks
+                    maxFrameSize = 16L * 1024L * 1024L
                     masking = false
                 }
 
@@ -160,12 +174,24 @@ class LocalChatServer(
                         )
                     }
 
-                    // Public health endpoint
+                    // Public health & network metadata endpoints (no secrets)
                     get("/api/health") {
                         call.respond(mapOf("status" to "ok", "clients" to activeSockets.size.toString()))
                     }
 
-                    // Authentication endpoints
+                    get("/api/config/network") {
+                        val currentIp = NetworkUtils.getLocalIpv4Address()
+                        call.respond(
+                            NetworkConfigResponse(
+                                lanUrl = "http://$currentIp:$port",
+                                tunnelUrl = repository.prefs.getTunnelUrl(),
+                                pqcSuite = PostQuantumCryptoManager.SUITE_NAME,
+                                version = "2.0.0"
+                            )
+                        )
+                    }
+
+                    // Authentication & Mutual Device Pairing
                     get("/api/auth/me") {
                         val session = resolveSession(call)
                         if (session == null) {
@@ -176,7 +202,8 @@ class LocalChatServer(
                             AuthStatusResponse(
                                 authenticated = true,
                                 clientId = session.clientId,
-                                clientLabel = session.clientLabel
+                                clientLabel = session.clientLabel,
+                                channel = session.channel
                             )
                         )
                     }
@@ -209,35 +236,75 @@ class LocalChatServer(
                         }
 
                         repository.rateLimiter.recordSuccess(remoteIp)
-                        val session = repository.sessionManager.createSession(
+                        val detectedChannel = detectChannel(call, req.channel)
+                        val pairing = repository.createPairingRequest(
                             remoteIp = remoteIp,
-                            clientLabel = req.label ?: "Web Client"
+                            clientLabel = req.label ?: "Web Client",
+                            channel = detectedChannel
                         )
-                        call.response.cookies.append(
-                            name = SESSION_COOKIE_NAME,
-                            value = session.token,
-                            httpOnly = true,
-                            path = "/",
-                            maxAge = 86400L,
-                            extensions = mapOf("SameSite" to "Lax")
-                        )
-                        repository.updateServerState {
-                            it.copy(activeSessions = repository.sessionManager.activeCount())
-                        }
-                        repository.addLog("INFO", "Client authenticated: ${session.clientLabel} ($remoteIp)")
+
                         call.respond(
-                            LoginResponse(
-                                token = session.token,
-                                clientId = session.clientId,
-                                clientLabel = session.clientLabel,
-                                expiresAt = session.expiresAt
+                            HttpStatusCode.Accepted,
+                            PairingPendingResponse(
+                                status = "pending_approval",
+                                pairingId = pairing.pairingId,
+                                sasCode = pairing.sasCode,
+                                clientLabel = pairing.clientLabel,
+                                channel = pairing.channel,
+                                expiresAt = pairing.expiresAt
                             )
                         )
+                    }
+
+                    get("/api/auth/pairing/{id}") {
+                        val pairingId = call.parameters["id"].orEmpty()
+                        val req = repository.sessionManager.getPairing(pairingId)
+                        if (req == null) {
+                            call.respond(HttpStatusCode.NotFound, PairingStatusResponse(status = "expired"))
+                            return@get
+                        }
+                        when (req.status) {
+                            SessionManager.PairingStatus.PENDING -> {
+                                call.respond(PairingStatusResponse(status = "pending"))
+                            }
+                            SessionManager.PairingStatus.APPROVED -> {
+                                val session = req.issuedSession
+                                if (session == null) {
+                                    call.respond(PairingStatusResponse(status = "expired"))
+                                    return@get
+                                }
+                                call.response.cookies.append(
+                                    name = SESSION_COOKIE_NAME,
+                                    value = session.token,
+                                    httpOnly = true,
+                                    path = "/",
+                                    maxAge = 86400L,
+                                    extensions = mapOf("SameSite" to "Lax")
+                                )
+                                call.respond(
+                                    PairingStatusResponse(
+                                        status = "approved",
+                                        token = session.token,
+                                        clientId = session.clientId,
+                                        clientLabel = session.clientLabel,
+                                        channel = session.channel,
+                                        expiresAt = session.expiresAt
+                                    )
+                                )
+                            }
+                            SessionManager.PairingStatus.REJECTED -> {
+                                call.respond(HttpStatusCode.Forbidden, PairingStatusResponse(status = "rejected"))
+                            }
+                            SessionManager.PairingStatus.EXPIRED -> {
+                                call.respond(HttpStatusCode.Gone, PairingStatusResponse(status = "expired"))
+                            }
+                        }
                     }
 
                     post("/api/auth/logout") {
                         val token = extractToken(call)
                         repository.sessionManager.revoke(token)
+                        repository.refreshPairingAndSessionLists()
                         call.response.cookies.append(
                             name = SESSION_COOKIE_NAME,
                             value = "",
@@ -246,9 +313,6 @@ class LocalChatServer(
                             maxAge = 0L,
                             extensions = mapOf("SameSite" to "Lax")
                         )
-                        repository.updateServerState {
-                            it.copy(activeSessions = repository.sessionManager.activeCount())
-                        }
                         call.respond(mapOf("status" to "logged_out"))
                     }
 
@@ -324,7 +388,7 @@ class LocalChatServer(
                         call.respond(mapOf("deleted" to id))
                     }
 
-                    // Single File Upload (protected, backwards-compatible)
+                    // Single File Upload (protected)
                     post("/api/files/upload") {
                         val session = requireAuth(call) ?: return@post
                         val multipart = call.receiveMultipart()
@@ -388,7 +452,7 @@ class LocalChatServer(
                         call.respond(HttpStatusCode.Created, created)
                     }
 
-                    // Multi-file & Full Folder Upload (protected, relativePath sanitized)
+                    // Multi-file & Full Folder Upload (protected)
                     post("/api/files/upload-batch") {
                         val session = requireAuth(call) ?: return@post
                         val multipart = call.receiveMultipart()
@@ -421,7 +485,6 @@ class LocalChatServer(
                                                     relativePaths.clear()
                                                     relativePaths.addAll(parsed)
                                                 } catch (_: Exception) {
-                                                    // Ignore malformed list, fall back to filename
                                                 }
                                             }
                                         }
@@ -513,7 +576,7 @@ class LocalChatServer(
                         call.respond(HttpStatusCode.Created, created)
                     }
 
-                    // Single File Download (supports standalone files & entries inside folders)
+                    // Single File Download
                     get("/api/files/download/{id}") {
                         if (requireAuth(call) == null) return@get
                         val fileId = call.parameters["id"].orEmpty()
@@ -574,7 +637,7 @@ class LocalChatServer(
                         val socketKey = "${session.clientId}-${System.nanoTime()}"
                         activeSockets[socketKey] = session to this
                         updateClientMetrics()
-                        repository.addLog("INFO", "WS connected: ${session.clientLabel} (${activeSockets.size} online)")
+                        repository.addLog("INFO", "WS connected: ${session.clientLabel} [${session.channel}] (${activeSockets.size} online)")
 
                         try {
                             send(
@@ -633,7 +696,6 @@ class LocalChatServer(
                                 }
                             }
                         } catch (_: Exception) {
-                            // Normal client disconnect
                         } finally {
                             activeSockets.remove(socketKey)
                             updateClientMetrics()
@@ -665,7 +727,7 @@ class LocalChatServer(
                     lastError = null
                 )
             }
-            repository.addLog("INFO", "Ktor CIO server listening on http://$ip:$port (bound to 0.0.0.0)")
+            repository.addLog("INFO", "Ktor CIO v2 listening on http://$ip:$port (bound to 0.0.0.0)")
         } catch (e: Exception) {
             repository.updateServerState {
                 it.copy(isRunning = false, lastError = e.message ?: "Failed to start server")
@@ -716,13 +778,16 @@ class LocalChatServer(
         val entries = activeSockets.entries.toList()
 
         if (event.event == "session_revoked") {
+            val targetId = event.clientId
             entries.forEach { (key, pair) ->
-                try {
-                    pair.second.send(Frame.Text(encoded))
-                    pair.second.close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "Session revoked"))
-                } catch (_: Exception) {
-                } finally {
-                    activeSockets.remove(key)
+                if (targetId == null || pair.first.clientId == targetId) {
+                    try {
+                        pair.second.send(Frame.Text(encoded))
+                        pair.second.close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "Session revoked"))
+                    } catch (_: Exception) {
+                    } finally {
+                        activeSockets.remove(key)
+                    }
                 }
             }
             updateClientMetrics()
@@ -745,6 +810,17 @@ class LocalChatServer(
                 connectedClients = activeSockets.size,
                 activeSessions = repository.sessionManager.activeCount()
             )
+        }
+    }
+
+    private fun detectChannel(call: ApplicationCall, hint: String?): String {
+        if (hint.equals("Internet Tunnel", ignoreCase = true)) return "Internet Tunnel"
+        val cfHeader = call.request.header("CF-Connecting-IP")
+        val forwardedProto = call.request.header("X-Forwarded-Proto")
+        return if (!cfHeader.isNullOrBlank() || forwardedProto.equals("https", ignoreCase = true)) {
+            "Internet Tunnel"
+        } else {
+            "LAN"
         }
     }
 

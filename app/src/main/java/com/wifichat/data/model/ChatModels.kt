@@ -40,22 +40,44 @@ data class ChatMessageDto(
 @Serializable
 data class LoginRequest(
     val password: String,
-    val label: String? = null
+    val label: String? = null,
+    val channel: String? = null // "LAN" | "Internet Tunnel"
 )
 
 @Serializable
-data class LoginResponse(
-    val token: String,
-    val clientId: String,
+data class PairingPendingResponse(
+    val status: String = "pending_approval",
+    val pairingId: String,
+    val sasCode: String,
     val clientLabel: String,
+    val channel: String,
     val expiresAt: Long
+)
+
+@Serializable
+data class PairingStatusResponse(
+    val status: String, // "pending" | "approved" | "rejected" | "expired"
+    val token: String? = null,
+    val clientId: String? = null,
+    val clientLabel: String? = null,
+    val channel: String? = null,
+    val expiresAt: Long? = null
 )
 
 @Serializable
 data class AuthStatusResponse(
     val authenticated: Boolean,
     val clientId: String? = null,
-    val clientLabel: String? = null
+    val clientLabel: String? = null,
+    val channel: String? = null
+)
+
+@Serializable
+data class NetworkConfigResponse(
+    val lanUrl: String,
+    val tunnelUrl: String,
+    val pqcSuite: String,
+    val version: String
 )
 
 @Serializable
@@ -115,6 +137,7 @@ data class ServerState(
     val port: Int = 8080,
     val connectedClients: Int = 0,
     val activeSessions: Int = 0,
+    val tunnelUrl: String = "",
     val lastError: String? = null
 ) {
     val serverUrl: String

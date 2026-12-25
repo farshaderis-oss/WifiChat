@@ -9,6 +9,7 @@
   --accent: #10b981;
   --accent-text: #042419;
   --secondary: #38bdf8;
+  --amber: #f59e0b;
   --danger: #ef4444;
 
   --bubble-out: #0e3a2f;
@@ -37,6 +38,7 @@ html[data-theme="light"] {
   --accent: #047857;
   --accent-text: #ffffff;
   --secondary: #0369a1;
+  --amber: #b45309;
   --danger: #b91c1c;
 
   --bubble-out: #dcfce7;
@@ -71,7 +73,48 @@ html, body {
   display: none !important;
 }
 
-/* Auth Screen */
+.badge-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.center-justify {
+  justify-content: center;
+}
+
+.center-text {
+  text-align: center;
+}
+
+.full-w {
+  width: 100%;
+  margin-top: 10px;
+}
+
+.channel-badge {
+  font-size: 11px;
+  font-weight: 800;
+  padding: 3px 8px;
+  border-radius: 999px;
+  direction: ltr;
+  letter-spacing: 0.03em;
+}
+
+.channel-badge.lan {
+  background: rgba(16, 185, 129, 0.2);
+  color: var(--accent);
+  border: 1px solid rgba(16, 185, 129, 0.5);
+}
+
+.channel-badge.tunnel {
+  background: rgba(245, 158, 11, 0.2);
+  color: var(--amber);
+  border: 1px solid rgba(245, 158, 11, 0.55);
+}
+
+/* Auth & Pairing Screens */
 .auth-wrapper {
   min-height: 100vh;
   display: flex;
@@ -83,7 +126,7 @@ html, body {
 
 .auth-card {
   width: 100%;
-  max-width: 420px;
+  max-width: 430px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 16px;
@@ -95,25 +138,24 @@ html, body {
   display: inline-block;
   font-size: 12px;
   font-weight: 700;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.04em;
   color: var(--accent-text);
   background: var(--accent);
   padding: 4px 10px;
   border-radius: 999px;
-  margin-bottom: 12px;
   direction: ltr;
 }
 
-.auth-card h1 {
+.auth-card h1, .auth-card h2 {
   margin: 0 0 8px 0;
-  font-size: 22px;
+  font-size: 21px;
 }
 
 .auth-subtitle {
-  margin: 0 0 20px 0;
+  margin: 0 0 18px 0;
   color: var(--text-muted);
-  font-size: 14px;
-  line-height: 1.6;
+  font-size: 13.5px;
+  line-height: 1.65;
 }
 
 .auth-card label {
@@ -132,12 +174,40 @@ html, body {
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--text);
-  font-size: 15px;
+  font-size: 14.5px;
   outline: none;
 }
 
 .auth-card input:focus {
   border-color: var(--accent);
+}
+
+.tunnel-details {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+}
+
+.tunnel-details summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--secondary);
+}
+
+.sas-code-box {
+  margin: 16px auto;
+  padding: 14px 18px;
+  border-radius: 12px;
+  background: var(--bg);
+  border: 2px solid var(--accent);
+  color: var(--accent);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 34px;
+  font-weight: 800;
+  letter-spacing: 0.2em;
 }
 
 .btn-primary {
@@ -187,6 +257,7 @@ html, body {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .status-dot {

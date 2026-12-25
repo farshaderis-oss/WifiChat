@@ -14,8 +14,8 @@ android {
         applicationId = "com.wifichat"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "2.0.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -58,7 +58,8 @@ android {
                 "META-INF/DEPENDENCIES",
                 "META-INF/LICENSE*",
                 "META-INF/NOTICE*",
-                "META-INF/io.netty.versions.properties"
+                "META-INF/io.netty.versions.properties",
+                "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
             )
         }
     }
@@ -85,6 +86,9 @@ dependencies {
     // Coroutines & Serialization
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.3")
+
+    // BouncyCastle Post-Quantum Cryptography (ML-KEM-768 / FIPS-203 + X25519 + HKDF)
+    implementation("org.bouncycastle:bcprov-jdk18on:1.79")
 
     // Room SQLite Persistence
     val roomVersion = "2.6.1"

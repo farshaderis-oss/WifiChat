@@ -5,7 +5,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -24,10 +23,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.LockReset
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -39,7 +41,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -56,6 +60,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wifichat.data.model.LogEntry
 import com.wifichat.data.model.ServerState
+import com.wifichat.security.PostQuantumCryptoManager
+import com.wifichat.security.SessionManager
 import com.wifichat.ui.theme.AccentAmber
 import com.wifichat.ui.theme.AccentBlue
 import com.wifichat.ui.theme.AccentDanger
@@ -68,7 +74,11 @@ import java.util.Locale
 fun HostSettingsScreen(
     serverState: ServerState,
     logs: List<LogEntry>,
+    approvedDevices: List<SessionManager.Session>,
     usingDefaultPassword: Boolean,
+    isHardwareKeystoreBacked: Boolean,
+    pqcSelfTestPassed: Boolean?,
+    flagSecureEnabled: Boolean,
     initialHostLabel: String,
     onStartServer: () -> Unit,
     onStopServer: () -> Unit,
@@ -76,6 +86,10 @@ fun HostSettingsScreen(
     onUpdatePassword: (String) -> Unit,
     onUpdatePort: (String) -> Unit,
     onUpdateHostLabel: (String) -> Unit,
+    onUpdateTunnelUrl: (String) -> Unit,
+    onToggleFlagSecure: (Boolean) -> Unit,
+    onRunPqcSelfTest: () -> Unit,
+    onRevokeDevice: (String) -> Unit,
     onRevokeSessions: () -> Unit,
     onClearLogs: () -> Unit
 ) {
@@ -83,6 +97,7 @@ fun HostSettingsScreen(
     var newPassword by remember { mutableStateOf("") }
     var portInput by remember(serverState.port) { mutableStateOf(serverState.port.toString()) }
     var labelInput by remember(initialHostLabel) { mutableStateOf(initialHostLabel) }
+    var tunnelInput by remember(serverState.tunnelUrl) { mutableStateOf(serverState.tunnelUrl) }
 
     Column(
         modifier = Modifier
@@ -107,7 +122,7 @@ fun HostSettingsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = if (serverState.isRunning) "● Server Running" else "○ Server Stopped",
+                        text = if (serverState.isRunning) "● Server Running (v2.0)" else "○ Server Stopped",
                         color = if (serverState.isRunning) AccentEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
                         fontWeight = FontWeight.Bold,
                         style = MaterialTheme.typography.titleMedium
@@ -138,7 +153,7 @@ fun HostSettingsScreen(
                             onClick = {
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 cm.setPrimaryClip(ClipData.newPlainText("WIFIChat URL", serverState.serverUrl))
-                                Toast.makeText(context, "URL copied", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "LAN URL copied", Toast.LENGTH_SHORT).show()
                             },
                             modifier = Modifier.size(28.dp)
                         ) {
@@ -157,7 +172,7 @@ fun HostSettingsScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = "Active Sessions: ${serverState.activeSessions}",
+                        text = "Approved Devices: ${approvedDevices.size}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -192,14 +207,192 @@ fun HostSettingsScreen(
             }
         }
 
-        // Security & Password Card
+        // Hybrid PQC & Hardware Hardening Card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            border = BorderStroke(1.dp, AccentEmerald.copy(alpha = 0.5f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.Security, null, tint = AccentEmerald, modifier = Modifier.size(20.dp))
+                    Text(
+                        text = "Post-Quantum & Keystore Hardening",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Text(
+                    text = PostQuantumCryptoManager.SUITE_NAME,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.5.sp,
+                    color = AccentBlue
+                )
+                Text(
+                    text = "Android Keystore: ${if (isHardwareKeystoreBacked) "Hardware-Backed (TEE/StrongBox)" else "Software-Backed Keystore"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                val pqcText = when (pqcSelfTestPassed) {
+                    true -> "● Hybrid PQC Self-Test: PASSED"
+                    false -> "● Hybrid PQC Self-Test: FAILED"
+                    null -> "○ Hybrid PQC Self-Test: Pending..."
+                }
+                val pqcColor = when (pqcSelfTestPassed) {
+                    true -> AccentEmerald
+                    false -> AccentDanger
+                    null -> AccentAmber
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(text = pqcText, color = pqcColor, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                    TextButton(onClick = onRunPqcSelfTest) {
+                        Text("Run Test")
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("FLAG_SECURE (Block Screenshots)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = "Prevents screenshots & Recents previews on this device",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = flagSecureEnabled,
+                        onCheckedChange = onToggleFlagSecure
+                    )
+                }
+            }
+        }
+
+        // LAN-First + Internet Tunnel URL Card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "LAN-First + Internet Tunnel URL",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "برای دسترسی خارج از وای‌فای داخلی، آدرس HTTPS تونل خود (مثل Cloudflare Tunnel یا Tailscale) را وارد کنید. کلاینت ابتدا LAN را با timeout 2.5s تست می‌کند و در صورت نبود، روی تونل سوییچ می‌شود.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = tunnelInput,
+                    onValueChange = { tunnelInput = it },
+                    label = { Text("https://your-tunnel.example.com") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Button(
+                    onClick = { onUpdateTunnelUrl(tunnelInput) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Save Internet Tunnel URL")
+                }
+            }
+        }
+
+        // Approved Devices & Instant Revocation Card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.Devices, null, tint = AccentBlue, modifier = Modifier.size(20.dp))
+                    Text(
+                        text = "Approved Devices (${approvedDevices.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                if (approvedDevices.isEmpty()) {
+                    Text(
+                        text = "No paired devices yet. New devices require your 6-digit SAS approval.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    approvedDevices.forEach { dev ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(Icons.Default.VerifiedUser, null, tint = AccentEmerald, modifier = Modifier.size(14.dp))
+                                        Text(dev.clientLabel, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
+                                    }
+                                    Text(
+                                        text = "${dev.channel} • ${dev.remoteIp}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (dev.channel == "LAN") AccentEmerald else AccentAmber
+                                    )
+                                }
+                                TextButton(onClick = { onRevokeDevice(dev.clientId) }) {
+                                    Text("Revoke", color = AccentDanger)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = onRevokeSessions,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentDanger),
+                    border = BorderStroke(1.dp, AccentDanger.copy(alpha = 0.6f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.LockReset, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Revoke All Devices & Sessions")
+                }
+            }
+        }
+
+        // Password & Network Card
         Card(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Authentication & Security", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text("Password & Network Settings", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
 
                 if (usingDefaultPassword) {
                     Surface(
@@ -240,28 +433,6 @@ fun HostSettingsScreen(
                 ) {
                     Text("Save Password (PBKDF2 Hash)")
                 }
-
-                OutlinedButton(
-                    onClick = onRevokeSessions,
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentDanger),
-                    border = BorderStroke(1.dp, AccentDanger.copy(alpha = 0.6f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(Icons.Default.LockReset, null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Revoke All Sessions")
-                }
-            }
-        }
-
-        // Network & Identity Card
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Network & Host Identity", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(

@@ -16,6 +16,7 @@ import com.wifichat.data.model.ServerState
 import com.wifichat.data.model.UploadProgress
 import com.wifichat.data.repository.ChatRepository
 import com.wifichat.network.NetworkUtils
+import com.wifichat.security.SessionManager
 import com.wifichat.service.ChatServerService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -38,9 +39,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val serverState: StateFlow<ServerState> = repository.serverState
     val logs: StateFlow<List<LogEntry>> = repository.logs
+    val pendingPairings: StateFlow<List<SessionManager.PairingRequest>> = repository.pendingPairings
+    val approvedDevices: StateFlow<List<SessionManager.Session>> = repository.approvedDevices
+    val pqcSelfTestPassed: StateFlow<Boolean?> = repository.pqcSelfTestPassed
 
     private val _darkTheme = MutableStateFlow(true)
     val darkTheme: StateFlow<Boolean> = _darkTheme.asStateFlow()
+
+    private val _flagSecureEnabled = MutableStateFlow(repository.prefs.isFlagSecureEnabled())
+    val flagSecureEnabled: StateFlow<Boolean> = _flagSecureEnabled.asStateFlow()
 
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
@@ -55,10 +62,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         refreshNetworkIp()
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.runPqcSelfTest()
+        }
     }
 
     fun toggleTheme() {
         _darkTheme.value = !_darkTheme.value
+    }
+
+    fun setFlagSecure(enabled: Boolean) {
+        repository.prefs.setFlagSecureEnabled(enabled)
+        _flagSecureEnabled.value = enabled
+        showBanner(if (enabled) "FLAG_SECURE enabled (screenshots blocked)" else "FLAG_SECURE disabled")
+    }
+
+    fun runPqcSelfTest() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = repository.runPqcSelfTest()
+            showBanner(if (ok) "PQC Hybrid Self-Test PASSED" else "PQC Self-Test FAILED")
+        }
+    }
+
+    fun approvePairing(pairingId: String) {
+        val session = repository.approvePairing(pairingId)
+        if (session != null) {
+            showBanner("Approved: ${session.clientLabel} (${session.channel})")
+        }
+    }
+
+    fun rejectPairing(pairingId: String) {
+        if (repository.rejectPairing(pairingId)) {
+            showBanner("Pairing request rejected")
+        }
+    }
+
+    fun revokeDevice(clientId: String) {
+        viewModelScope.launch {
+            repository.revokeDevice(clientId)
+            showBanner("Device session revoked")
+        }
+    }
+
+    fun updateTunnelUrl(url: String) {
+        val trimmed = url.trim().trimEnd('/')
+        if (trimmed.isNotEmpty() && !trimmed.startsWith("https://") && !trimmed.startsWith("http://")) {
+            showBanner("Tunnel URL must start with https:// or http://")
+            return
+        }
+        repository.prefs.setTunnelUrl(trimmed)
+        repository.updateServerState { it.copy(tunnelUrl = trimmed) }
+        repository.addLog("INFO", "Internet Tunnel URL updated: ${trimmed.ifBlank { "(cleared)" }}")
+        showBanner(if (trimmed.isBlank()) "Tunnel URL cleared" else "Tunnel URL saved")
     }
 
     fun startServer() {
@@ -77,7 +132,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshNetworkIp() {
         val ip = NetworkUtils.getLocalIpv4Address()
-        repository.updateServerState { it.copy(ipAddress = ip, port = repository.prefs.getPort()) }
+        repository.updateServerState {
+            it.copy(
+                ipAddress = ip,
+                port = repository.prefs.getPort(),
+                tunnelUrl = repository.prefs.getTunnelUrl()
+            )
+        }
+        repository.refreshPairingAndSessionLists()
     }
 
     fun sendMessage(content: String, type: String) {
@@ -113,10 +175,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         activeUploadJob = null
         _uploadProgress.value = null
         showBanner("Upload canceled")
-    }
-
-    fun sendFileFromUri(context: Context, uri: Uri) {
-        sendMultipleFilesFromUris(context, listOf(uri))
     }
 
     fun sendMultipleFilesFromUris(context: Context, uris: List<Uri>) {

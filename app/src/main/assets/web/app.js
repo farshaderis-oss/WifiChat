@@ -1,9 +1,14 @@
 (() => {
   "use strict";
 
-  const LARGE_MESSAGE_BYTES = 64 * 1024; // 64 KB threshold -> HTTP POST fallback
+  const LARGE_MESSAGE_BYTES = 64 * 1024;
   const MAX_RECONNECT_MS = 15000;
   const MAX_BATCH_FILES = 250;
+  const LAN_PROBE_TIMEOUT_MS = 2500;
+
+  let apiBase = location.origin;
+  let activeChannel = location.protocol === "https:" ? "Internet Tunnel" : "LAN";
+  let tunnelUrl = localStorage.getItem("wifichat_tunnel_url") || "";
 
   let sessionToken = localStorage.getItem("wifichat_token") || null;
   let clientId = null;
@@ -15,6 +20,7 @@
   let reconnectAttempts = 0;
   let reconnectTimer = null;
   let pingTimer = null;
+  let pairingPollTimer = null;
   let activeUploadXhr = null;
 
   const messagesMap = new Map();
@@ -23,13 +29,24 @@
 
   // DOM Elements
   const loginView = document.getElementById("login-view");
+  const pairingView = document.getElementById("pairing-view");
   const chatView = document.getElementById("chat-view");
+
   const loginForm = document.getElementById("login-form");
   const loginPassword = document.getElementById("login-password");
   const loginLabel = document.getElementById("login-label");
   const loginError = document.getElementById("login-error");
+  const loginChannelBadge = document.getElementById("login-channel-badge");
+  const tunnelUrlInput = document.getElementById("tunnel-url-input");
+  const saveTunnelBtn = document.getElementById("save-tunnel-btn");
+
+  const pairingChannelBadge = document.getElementById("pairing-channel-badge");
+  const pairingSasCode = document.getElementById("pairing-sas-code");
+  const pairingDeviceInfo = document.getElementById("pairing-device-info");
+  const cancelPairingBtn = document.getElementById("cancel-pairing-btn");
 
   const wsIndicator = document.getElementById("ws-indicator");
+  const channelBadge = document.getElementById("channel-badge");
   const onlineCount = document.getElementById("online-count");
   const clientIdentity = document.getElementById("client-identity");
   const themeToggle = document.getElementById("theme-toggle");
@@ -55,6 +72,19 @@
   const sendBtn = document.getElementById("send-btn");
   const toastEl = document.getElementById("toast");
 
+  tunnelUrlInput.value = tunnelUrl;
+
+  saveTunnelBtn.addEventListener("click", () => {
+    const cleaned = tunnelUrlInput.value.trim().replace(/\/+$/, "");
+    if (cleaned && !cleaned.startsWith("https://") && !cleaned.startsWith("http://")) {
+      showToast("آدرس تونل باید با https:// یا http:// شروع شود");
+      return;
+    }
+    tunnelUrl = cleaned;
+    localStorage.setItem("wifichat_tunnel_url", tunnelUrl);
+    showToast(tunnelUrl ? "آدرس تونل ذخیره شد" : "آدرس تونل پاک شد");
+  });
+
   // Theme setup (Dark Mode default)
   const savedTheme = localStorage.getItem("wifichat_theme") || "dark";
   applyTheme(savedTheme);
@@ -69,6 +99,19 @@
     const current = document.documentElement.getAttribute("data-theme");
     applyTheme(current === "dark" ? "light" : "dark");
   });
+
+  function updateChannelBadges(channel) {
+    activeChannel = channel;
+    const isTunnel = channel === "Internet Tunnel";
+    const cls = isTunnel ? "channel-badge tunnel" : "channel-badge lan";
+    const text = isTunnel ? "Internet Tunnel" : "LAN";
+    [loginChannelBadge, pairingChannelBadge, channelBadge].forEach((el) => {
+      if (el) {
+        el.className = cls;
+        el.textContent = text;
+      }
+    });
+  }
 
   function showToast(text) {
     toastEl.textContent = text;
@@ -85,8 +128,14 @@
     return headers;
   }
 
+  function apiUrl(path) {
+    return `${apiBase}${path}`;
+  }
+
   function showLogin(errorMsg = "") {
+    stopPairingPoll();
     disconnectWs();
+    pairingView.classList.add("hidden");
     chatView.classList.add("hidden");
     loginView.classList.remove("hidden");
     if (errorMsg) {
@@ -97,16 +146,93 @@
     }
   }
 
-  function showChat() {
+  function showPairing(sasCode, label, channel) {
     loginView.classList.add("hidden");
-    chatView.classList.remove("hidden");
-    clientIdentity.textContent = clientLabel ? `${clientLabel} (${clientId || ""})` : "";
+    chatView.classList.add("hidden");
+    pairingView.classList.remove("hidden");
+    pairingSasCode.textContent = sasCode;
+    pairingDeviceInfo.textContent = `${label} • ${channel}`;
+    updateChannelBadges(channel);
   }
 
-  // Initial session check
-  async function bootstrap() {
+  function showChat() {
+    stopPairingPoll();
+    loginView.classList.add("hidden");
+    pairingView.classList.add("hidden");
+    chatView.classList.remove("hidden");
+    clientIdentity.textContent = clientLabel ? `${clientLabel} (${clientId || ""})` : "";
+    updateChannelBadges(activeChannel);
+  }
+
+  function stopPairingPoll() {
+    clearInterval(pairingPollTimer);
+    pairingPollTimer = null;
+  }
+
+  cancelPairingBtn.addEventListener("click", () => {
+    stopPairingPoll();
+    showLogin();
+  });
+
+  // Smart LAN-First Probe (2.5s timeout) + Automatic Tunnel Fallback
+  async function probeEndpoint(baseUrl, timeoutMs) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const res = await fetch("/api/auth/me", {
+      const res = await fetch(`${baseUrl}/api/health`, {
+        signal: controller.signal,
+        cache: "no-store"
+      });
+      return res.ok;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function selectBestEndpoint() {
+    const originOk = await probeEndpoint(location.origin, LAN_PROBE_TIMEOUT_MS);
+    if (originOk) {
+      apiBase = location.origin;
+      const detected = location.protocol === "https:" ? "Internet Tunnel" : "LAN";
+      updateChannelBadges(detected);
+      // Sync host-configured tunnel URL quietly for future fallback
+      try {
+        const cfgRes = await fetch(apiUrl("/api/config/network"), { cache: "no-store" });
+        if (cfgRes.ok) {
+          const cfg = await cfgRes.json();
+          if (cfg.tunnelUrl && !tunnelUrl) {
+            tunnelUrl = cfg.tunnelUrl;
+            tunnelUrlInput.value = tunnelUrl;
+            localStorage.setItem("wifichat_tunnel_url", tunnelUrl);
+          }
+        }
+      } catch {
+        // Ignore config sync errors
+      }
+      return true;
+    }
+
+    if (tunnelUrl) {
+      const tunnelOk = await probeEndpoint(tunnelUrl, 5000);
+      if (tunnelOk) {
+        apiBase = tunnelUrl;
+        updateChannelBadges("Internet Tunnel");
+        showToast("شبکه LAN در دسترس نبود؛ اتصال از طریق Internet Tunnel برقرار شد.");
+        return true;
+      }
+    }
+
+    apiBase = location.origin;
+    updateChannelBadges("LAN");
+    return false;
+  }
+
+  async function bootstrap() {
+    await selectBestEndpoint();
+    try {
+      const res = await fetch(apiUrl("/api/auth/me"), {
         credentials: "same-origin",
         headers: authHeaders()
       });
@@ -119,6 +245,7 @@
       const data = await res.json();
       clientId = data.clientId;
       clientLabel = data.clientLabel || "Web Client";
+      if (data.channel) updateChannelBadges(data.channel);
       showChat();
       await loadMessages();
       connectWs();
@@ -134,44 +261,76 @@
     const password = loginPassword.value;
     const label = loginLabel.value.trim() || "Web Client";
 
+    await selectBestEndpoint();
+
     try {
-      const res = await fetch("/api/auth/login", {
+      const res = await fetch(apiUrl("/api/auth/login"), {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ password, label })
+        body: JSON.stringify({ password, label, channel: activeChannel })
       });
 
       const data = await res.json().catch(() => ({}));
+      if (res.status === 202 && data.pairingId) {
+        loginPassword.value = "";
+        showPairing(data.sasCode || "------", data.clientLabel || label, data.channel || activeChannel);
+        startPairingPoll(data.pairingId);
+        return;
+      }
+
       if (!res.ok) {
         loginError.textContent = data.error || "رمز عبور اشتباه است";
         loginError.classList.remove("hidden");
         return;
       }
-
-      sessionToken = data.token;
-      localStorage.setItem("wifichat_token", sessionToken);
-      clientId = data.clientId;
-      clientLabel = data.clientLabel;
-      loginPassword.value = "";
-      showChat();
-      await loadMessages();
-      connectWs();
     } catch {
-      loginError.textContent = "عدم دسترسی به سرور";
+      loginError.textContent = "عدم دسترسی به سرور (LAN و تونل در دسترس نیستند)";
       loginError.classList.remove("hidden");
     }
   });
 
+  function startPairingPoll(pairingId) {
+    stopPairingPoll();
+    pairingPollTimer = setInterval(async () => {
+      try {
+        const res = await fetch(apiUrl(`/api/auth/pairing/${encodeURIComponent(pairingId)}`), {
+          credentials: "same-origin",
+          cache: "no-store"
+        });
+        const data = await res.json().catch(() => ({}));
+        if (data.status === "approved" && data.token) {
+          stopPairingPoll();
+          sessionToken = data.token;
+          localStorage.setItem("wifichat_token", sessionToken);
+          clientId = data.clientId;
+          clientLabel = data.clientLabel || "Web Client";
+          if (data.channel) updateChannelBadges(data.channel);
+          showChat();
+          await loadMessages();
+          connectWs();
+        } else if (data.status === "rejected" || res.status === 403) {
+          stopPairingPoll();
+          showLogin("درخواست اتصال توسط میزبان رد شد.");
+        } else if (data.status === "expired" || res.status === 404 || res.status === 410) {
+          stopPairingPoll();
+          showLogin("زمان تأیید به پایان رسید. دوباره تلاش کنید.");
+        }
+      } catch {
+        // Retry next tick
+      }
+    }, 1500);
+  }
+
   logoutBtn.addEventListener("click", async () => {
     try {
-      await fetch("/api/auth/logout", {
+      await fetch(apiUrl("/api/auth/logout"), {
         method: "POST",
         credentials: "same-origin",
         headers: authHeaders()
       });
     } catch {
-      // Ignore network errors during logout
+      // Ignore network errors
     }
     sessionToken = null;
     localStorage.removeItem("wifichat_token");
@@ -181,7 +340,7 @@
   });
 
   async function loadMessages() {
-    const res = await fetch("/api/messages", {
+    const res = await fetch(apiUrl("/api/messages"), {
       credentials: "same-origin",
       headers: authHeaders()
     });
@@ -196,13 +355,16 @@
     renderMessages(true);
   }
 
+  function buildWsUrl() {
+    const url = new URL(apiBase);
+    const proto = url.protocol === "https:" ? "wss:" : "ws:";
+    const tokenQuery = sessionToken ? `?token=${encodeURIComponent(sessionToken)}` : "";
+    return `${proto}//${url.host}/ws${tokenQuery}`;
+  }
+
   function connectWs() {
     disconnectWs();
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const tokenQuery = sessionToken ? `?token=${encodeURIComponent(sessionToken)}` : "";
-    const wsUrl = `${proto}//${location.host}/ws${tokenQuery}`;
-
-    ws = new WebSocket(wsUrl);
+    ws = new WebSocket(buildWsUrl());
 
     ws.onopen = () => {
       reconnectAttempts = 0;
@@ -246,9 +408,11 @@
           }
           break;
         case "session_revoked":
-          sessionToken = null;
-          localStorage.removeItem("wifichat_token");
-          showLogin("دسترسی همه کاربران توسط میزبان لغو شد.");
+          if (!data.clientId || data.clientId === clientId) {
+            sessionToken = null;
+            localStorage.removeItem("wifichat_token");
+            showLogin("دسترسی این دستگاه توسط میزبان لغو شد.");
+          }
           break;
       }
     };
@@ -260,7 +424,10 @@
       if (sessionToken) {
         const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), MAX_RECONNECT_MS);
         reconnectAttempts++;
-        reconnectTimer = setTimeout(connectWs, delay);
+        reconnectTimer = setTimeout(async () => {
+          await selectBestEndpoint();
+          connectWs();
+        }, delay);
       }
     };
 
@@ -323,7 +490,7 @@
     if (editingMessageId) {
       const targetId = editingMessageId;
       try {
-        const res = await fetch(`/api/messages/${encodeURIComponent(targetId)}`, {
+        const res = await fetch(apiUrl(`/api/messages/${encodeURIComponent(targetId)}`), {
           method: "PUT",
           credentials: "same-origin",
           headers: authHeaders({ "Content-Type": "application/json" }),
@@ -347,7 +514,7 @@
     const byteLen = new TextEncoder().encode(content).length;
     if (byteLen > LARGE_MESSAGE_BYTES || !ws || ws.readyState !== WebSocket.OPEN) {
       try {
-        const res = await fetch("/api/messages", {
+        const res = await fetch(apiUrl("/api/messages"), {
           method: "POST",
           credentials: "same-origin",
           headers: authHeaders({ "Content-Type": "application/json" }),
@@ -377,7 +544,6 @@
     messageInput.value = "";
   }
 
-  // Cancel active upload
   uploadCancelBtn.addEventListener("click", () => {
     if (activeUploadXhr) {
       activeUploadXhr.abort();
@@ -387,7 +553,6 @@
     }
   });
 
-  // Single or Multi-file picker
   fileInput.addEventListener("change", () => {
     const files = Array.from(fileInput.files || []);
     fileInput.value = "";
@@ -400,7 +565,6 @@
     }
   });
 
-  // Folder picker with graceful fallback check
   const supportsDirectoryPicker = "webkitdirectory" in document.createElement("input");
   folderTriggerBtn.addEventListener("click", () => {
     if (!supportsDirectoryPicker) {
@@ -426,7 +590,7 @@
     formData.append("senderLabel", clientLabel);
     formData.append("file", file, file.name);
 
-    sendUploadXhr("/api/files/upload", formData, file.name, `فایل ارسال شد: ${file.name}`);
+    sendUploadXhr(apiUrl("/api/files/upload"), formData, file.name, `فایل ارسال شد: ${file.name}`);
   }
 
   function uploadBatchOrFolder(files, isBatch) {
@@ -451,7 +615,6 @@
     formData.append("senderLabel", clientLabel);
     formData.append("folderName", folderName);
     formData.append("isBatch", String(isBatch));
-    // Send relativePaths JSON array BEFORE file parts so server maps indices reliably
     formData.append("relativePaths", JSON.stringify(relativePaths));
 
     files.forEach((file) => {
@@ -460,7 +623,7 @@
 
     const label = `${isBatch ? "چند فایل" : "پوشه"}: ${folderName} (${files.length} فایل • ${formatBytes(totalBytes)})`;
     sendUploadXhr(
-      "/api/files/upload-batch",
+      apiUrl("/api/files/upload-batch"),
       formData,
       label,
       `${isBatch ? "فایل‌ها ارسال شدند" : "پوشه ارسال شد"}: ${folderName} (${files.length} فایل)`
@@ -524,7 +687,6 @@
     xhr.send(formData);
   }
 
-  // Reliable copy helper (HTTP LAN safe)
   async function copyFullText(rawText) {
     try {
       if (navigator.clipboard && window.isSecureContext) {
@@ -595,7 +757,6 @@
       const bubble = document.createElement("div");
       bubble.className = `msg-bubble ${isFileOrFolder ? "file-bubble" : ""}`;
 
-      // Header + three-dot menu
       const header = document.createElement("div");
       header.className = "msg-header";
 
@@ -652,7 +813,7 @@
       addMenuItem(
         "حذف (Delete)",
         async () => {
-          const res = await fetch(`/api/messages/${encodeURIComponent(msg.id)}`, {
+          const res = await fetch(apiUrl(`/api/messages/${encodeURIComponent(msg.id)}`), {
             method: "DELETE",
             credentials: "same-origin",
             headers: authHeaders()
@@ -676,7 +837,6 @@
       header.appendChild(menuWrap);
       bubble.appendChild(header);
 
-      // Content body
       if (msg.type === "code") {
         const wrap = document.createElement("div");
         wrap.className = "code-block-wrap";
@@ -726,7 +886,7 @@
         if (msg.fileId) {
           const dl = document.createElement("a");
           dl.className = "file-download-btn";
-          dl.href = `/api/files/download/${encodeURIComponent(msg.fileId)}`;
+          dl.href = apiUrl(`/api/files/download/${encodeURIComponent(msg.fileId)}`);
           dl.setAttribute("download", msg.fileName || "file.bin");
           dl.textContent = "دانلود فایل";
           meta.appendChild(dl);
@@ -779,7 +939,7 @@
 
           const zipLink = document.createElement("a");
           zipLink.className = "file-download-btn";
-          zipLink.href = `/api/folders/${encodeURIComponent(manifest.folderId)}/zip`;
+          zipLink.href = apiUrl(`/api/folders/${encodeURIComponent(manifest.folderId)}/zip`);
           zipLink.setAttribute("download", `${manifest.folderName || "folder"}.zip`);
           zipLink.textContent = "دانلود همه (ZIP)";
           actions.appendChild(zipLink);
@@ -816,7 +976,7 @@
 
               const dlEl = document.createElement("a");
               dlEl.className = "folder-item-dl";
-              dlEl.href = `/api/files/download/${encodeURIComponent(entry.fileId)}`;
+              dlEl.href = apiUrl(`/api/files/download/${encodeURIComponent(entry.fileId)}`);
               dlEl.setAttribute("download", entry.fileName || "file.bin");
               dlEl.textContent = "⬇️";
               dlEl.title = "دانلود این فایل";
@@ -845,7 +1005,6 @@
         bubble.appendChild(textDiv);
       }
 
-      // Footer
       const footer = document.createElement("div");
       footer.className = "msg-footer";
       if (msg.editedAt) {

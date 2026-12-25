@@ -3,16 +3,19 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>WIFIChat — Local LAN Messenger</title>
+  <title>WIFIChat v2 — PQC Secure LAN Messenger</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
   <!-- Authentication View -->
   <main id="login-view" class="auth-wrapper">
     <section class="auth-card" aria-labelledby="login-title">
-      <div class="brand-badge">WIFIChat LAN</div>
-      <h1 id="login-title">ورود به چت شبکه محلی</h1>
-      <p class="auth-subtitle">برای اتصال به سرور میزبان، فقط رمز عبور را وارد کنید.</p>
+      <div class="badge-row">
+        <span class="brand-badge">WIFIChat v2</span>
+        <span id="login-channel-badge" class="channel-badge lan">LAN</span>
+      </div>
+      <h1 id="login-title">ورود امن به WIFIChat</h1>
+      <p class="auth-subtitle">رمز عبور میزبان را وارد کنید. پس از ارسال، برای امنیت بیشتر باید کد ۶ رقمی روی گوشی میزبان تأیید شود.</p>
 
       <form id="login-form" autocomplete="off">
         <label for="login-password">رمز عبور میزبان (Password)</label>
@@ -24,7 +27,7 @@
           autofocus
         />
 
-        <label for="login-label">نام نمایشی (اختیاری)</label>
+        <label for="login-label">نام دستگاه (اختیاری)</label>
         <input
           id="login-label"
           type="text"
@@ -32,9 +35,36 @@
           placeholder="مثلاً: Laptop Chrome"
         />
 
-        <button id="login-btn" type="submit" class="btn-primary">ورود به چت</button>
+        <details class="tunnel-details">
+          <summary>تنظیم تونل اینترنتی Fallback (اختیاری)</summary>
+          <label for="tunnel-url-input">آدرس HTTPS تونل (Cloudflare Tunnel / Tailscale)</label>
+          <input
+            id="tunnel-url-input"
+            type="url"
+            dir="ltr"
+            placeholder="https://your-tunnel.trycloudflare.com"
+          />
+          <button id="save-tunnel-btn" type="button" class="btn-secondary full-w">ذخیره آدرس تونل</button>
+        </details>
+
+        <button id="login-btn" type="submit" class="btn-primary">درخواست اتصال</button>
         <div id="login-error" class="error-banner hidden" role="alert"></div>
       </form>
+    </section>
+  </main>
+
+  <!-- Mutual Device Pairing Wait View -->
+  <main id="pairing-view" class="auth-wrapper hidden">
+    <section class="auth-card center-text">
+      <div class="badge-row center-justify">
+        <span class="brand-badge">تأیید دوطرفه (SAS)</span>
+        <span id="pairing-channel-badge" class="channel-badge lan">LAN</span>
+      </div>
+      <h2>در انتظار تأیید میزبان...</h2>
+      <p class="auth-subtitle">روی گوشی میزبان، دکمه <strong>تأیید اتصال</strong> را بزنید و مطمئن شوید کد زیر یکسان است:</p>
+      <div id="pairing-sas-code" class="sas-code-box" dir="ltr">------</div>
+      <p id="pairing-device-info" class="identity-text"></p>
+      <button id="cancel-pairing-btn" type="button" class="btn-secondary full-w">انصراف</button>
     </section>
   </main>
 
@@ -45,6 +75,7 @@
         <div class="brand-row">
           <span id="ws-indicator" class="status-dot offline" title="Connection status"></span>
           <span class="app-title">WIFIChat</span>
+          <span id="channel-badge" class="channel-badge lan">LAN</span>
           <span id="online-count" class="pill-count">0 online</span>
         </div>
         <span id="client-identity" class="identity-text"></span>
